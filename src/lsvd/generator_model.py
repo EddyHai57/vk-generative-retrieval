@@ -1,7 +1,8 @@
-"""A1 encoder-decoder with LSVD event histories and optional dense retrieval."""
+"""SID generator with LSVD event histories and optional dense retrieval."""
 
 from dataclasses import dataclass
 import math
+from typing import ClassVar
 
 import torch
 from torch import nn
@@ -9,6 +10,7 @@ from torch.nn import functional as F
 
 from vkgr.tiger_arch import _Core
 
+from .generator_lazy import LazyDecoder
 from .two_tower import corrected_loss
 
 
@@ -38,6 +40,15 @@ class GeneratorConfig:
     max_history: int = 200
     user_hash_seed: int = 2026111801
     temperature: float = 0.1
+    # Keep the original plan's checkpoint configuration fields.
+    architecture: ClassVar[str] = "encoder_decoder"
+
+
+@dataclass
+class LazyGeneratorConfig(GeneratorConfig):
+    encoder_layers: int = 0
+    decoder_layers: int = 8
+    architecture: str = "lazy_decoder"
 
 
 def _attention_padding(padding):
@@ -48,7 +59,7 @@ def _attention_padding(padding):
 
 
 class GeneratorModel(nn.Module):
-    def __init__(self, config: GeneratorConfig):
+    def __init__(self, config: GeneratorConfig, *, input_norm=False):
         super().__init__()
         if config.history_mode not in {"event", "tiger", "event_no_feedback"}:
             raise ValueError(f"unknown generator history mode {config.history_mode!r}")
@@ -67,12 +78,18 @@ class GeneratorModel(nn.Module):
             self.event_projection = nn.Sequential(
                 nn.Linear(event_dim, dim), nn.ReLU(), nn.Linear(dim, dim)
             )
-        self.transformer = _Core(
-            dim, config.heads, config.head_dim, config.encoder_layers,
-            config.decoder_layers, config.ff, config.dropout,
-        )
+        if config.architecture == "lazy_decoder":
+            self.transformer = None
+            self.lazy_decoder = LazyDecoder(config, SID_LAYERS)
+        else:
+            self.transformer = _Core(
+                dim, config.heads, config.head_dim, config.encoder_layers,
+                config.decoder_layers, config.ff, config.dropout,
+            )
+            self.lazy_decoder = None
         self.sid_heads = nn.ModuleList(nn.Linear(dim, config.size) for _ in range(SID_LAYERS))
         self.dense_head = nn.Linear(dim, config.vector_dim) if config.shared_head else None
+        self.input_norm = nn.LayerNorm(dim) if input_norm else None
 
     def _sid_tokens(self, codes):
         layers = torch.arange(codes.shape[-1], device=codes.device)
@@ -98,8 +115,7 @@ class GeneratorModel(nn.Module):
         ), dim=-1)
         return self.event_projection(features)
 
-    def encode(self, history):
-        """Encode strictly earlier events. Returned padding also marks empty rows."""
+    def _embed_history(self, history):
         valid = history["valid"]
         batch, width = valid.shape
         codes = history["codes"]
@@ -120,20 +136,34 @@ class GeneratorModel(nn.Module):
             else:
                 x = self._embed_events(history, valid, tokens)
             x = x.masked_fill(padding[..., None], 0)
+        return x, padding
 
+    def encode(self, history):
+        """Encode strictly earlier events. Returned padding also marks empty rows."""
+        x, padding = self._embed_history(history)
+        if self.lazy_decoder is not None:
+            return self.lazy_decoder.context(x).masked_fill(padding[..., None], 0), padding
+        if self.input_norm is not None:
+            x = self.input_norm(x).masked_fill(padding[..., None], 0)
         safe_padding = _attention_padding(padding)
         for layer in self.transformer.encoder.layers:
             x = layer(x, safe_padding)
         return self.transformer.encoder.norm(x), padding
 
     def user_vector(self, memory, padding):
-        """Read the last real encoder state, with the dummy for empty training rows."""
+        """Read the final real encoder state or the lazy decoder's BOS state."""
         if self.dense_head is None:
             return None
+        if self.lazy_decoder is not None:
+            prefix = padding.new_empty((padding.shape[0], 0), dtype=torch.long)
+            return self._dense_user(self._decode_prefix(memory, padding, prefix)[:, 0])
         positions = torch.arange(memory.shape[1], device=memory.device)
         last = positions.masked_fill(padding, 0).amax(dim=1)
         readout = memory[torch.arange(memory.shape[0], device=memory.device), last]
-        return F.normalize(self.dense_head(readout).float(), dim=-1)
+        return self._dense_user(readout)
+
+    def _dense_user(self, states):
+        return F.normalize(self.dense_head(states).float(), dim=-1)
 
     def _decode_prefix(self, memory, padding, prefixes):
         bos = torch.full((prefixes.shape[0], 1), BOS, device=prefixes.device, dtype=torch.long)
@@ -142,6 +172,9 @@ class GeneratorModel(nn.Module):
         x = (self.sid_embedding(tokens) * math.sqrt(self.config.d_model)
              + self.decoder_position(positions)[None])
         safe_padding = _attention_padding(padding)
+        if self.lazy_decoder is not None:
+            keys = self.lazy_decoder.keys(memory)
+            return self.lazy_decoder(x[:, None], keys, ~safe_padding[:, None, None, :])[:, 0]
         for layer in self.transformer.decoder.layers:
             x = layer(x, memory, safe_padding)
         return self.transformer.decoder.norm(x)
@@ -155,7 +188,7 @@ class GeneratorModel(nn.Module):
 
     @torch.no_grad()
     def make_beam_scorer(self, memory, padding, *, hypothesis_batch_size: int = 128):
-        """Cache encoder K/V for one eval batch and score raw [B, W, step] prefixes.
+        """Cache history keys for one eval batch and score raw [B, W, step] prefixes.
 
         Use the scorer before changing model weights, device, or precision.
         """
@@ -165,14 +198,17 @@ class GeneratorModel(nn.Module):
             raise ValueError("hypothesis batch size must be positive")
         batch_size = memory.shape[0]
         valid_keys = ~_attention_padding(padding)[:, None, None, :]
-        decoder = self.transformer.decoder
-        cross_memory = []
-        for layer in decoder.layers:
-            attention = layer.multihead_attn
-            kv = F.linear(memory, attention.in_proj_weight[attention.inner:],
-                          attention.in_proj_bias[attention.inner:])
-            kv = kv.unflatten(-1, (2, attention.heads, attention.head_dim))
-            cross_memory.append(kv.permute(2, 0, 3, 1, 4).unbind(0))
+        if self.lazy_decoder is not None:
+            context_keys = self.lazy_decoder.keys(memory)
+        else:
+            decoder = self.transformer.decoder
+            cross_memory = []
+            for layer in decoder.layers:
+                attention = layer.multihead_attn
+                kv = F.linear(memory, attention.in_proj_weight[attention.inner:],
+                              attention.in_proj_bias[attention.inner:])
+                kv = kv.unflatten(-1, (2, attention.heads, attention.head_dim))
+                cross_memory.append(kv.permute(2, 0, 3, 1, 4).unbind(0))
 
         def score_batch(prefixes, owners):
             batch, width, depth = prefixes.shape
@@ -182,6 +218,10 @@ class GeneratorModel(nn.Module):
             positions = torch.arange(steps, device=prefixes.device)
             x = (self.sid_embedding(tokens) * math.sqrt(self.config.d_model)
                  + self.decoder_position(positions)[None])
+            if self.lazy_decoder is not None:
+                hidden = x.reshape(batch, width, steps, self.config.d_model)
+                states = self.lazy_decoder(hidden, context_keys[owners], valid_keys[owners])
+                return self.sid_heads[depth](states[:, :, -1])
             for layer, (keys, values) in zip(decoder.layers, cross_memory):
                 x = layer.norm1(x + layer.dropout1(layer.self_attn(x, x, None, True)))
                 attention = layer.multihead_attn
@@ -216,9 +256,14 @@ class GeneratorModel(nn.Module):
 
     def sid_logits(self, memory, padding, target_codes):
         """Teacher forcing with BOS and the first two raw target codes."""
+        return self._sid_head_logits(self._target_states(memory, padding, target_codes))
+
+    def _target_states(self, memory, padding, target_codes):
         if target_codes.ndim != 2 or target_codes.shape[1] != SID_LAYERS:
             raise ValueError("invalid generator target shape")
-        states = self._decode_prefix(memory, padding, target_codes[:, :-1])
+        return self._decode_prefix(memory, padding, target_codes[:, :-1])
+
+    def _sid_head_logits(self, states):
         return torch.stack([head(states[:, depth]) for depth, head in enumerate(self.sid_heads)], dim=1)
 
     @staticmethod
@@ -245,8 +290,12 @@ class GeneratorModel(nn.Module):
         """Compute the SID and optional corrected dense objectives, weighted 1:1."""
         memory, padding = self.encode(history)
         weights = self._loss_weights(target_codes, weights)
-        sid = self._sid_cross_entropy(self.sid_logits(memory, padding, target_codes), target_codes, weights)
-        actor = self.user_vector(memory, padding)
+        states = self._target_states(memory, padding, target_codes)
+        sid = self._sid_cross_entropy(self._sid_head_logits(states), target_codes, weights)
+        if self.lazy_decoder is not None and self.dense_head is not None:
+            actor = self._dense_user(states[:, 0])
+        else:
+            actor = self.user_vector(memory, padding)
         if actor is None:
             return sid, sid, sid.new_zeros(())
         dense, _ = corrected_loss(

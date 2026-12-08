@@ -1,32 +1,48 @@
 """Generator training and week25 evaluation on the frozen tensor inputs."""
 
 import argparse
+from contextlib import ExitStack, contextmanager, nullcontext
 import copy
 from dataclasses import asdict, replace
 import hashlib
 import json
+import math
 from pathlib import Path
 import random
 import time
 
 import numpy as np
 import torch
+from vkgr import tiger_arch
 
 from .generator_decode import DecodeConfig, GeneratorRanker, PrefixTrie
 from .generator_eval import ROUTES, early_recall, evaluate_predictions, predict, report_ks, supply_summary
-from .generator_model import GeneratorConfig, GeneratorModel
+from .generator_model import GeneratorConfig, GeneratorModel, LazyGeneratorConfig
 from .pre_rental_deploy import sha256_file, verify_manifest
 from .pre_rental_probe import write_receipt
 from .two_tower import user_hash
-from .two_tower_checkpoint import CheckpointManager
+from .two_tower_checkpoint import CheckpointManager, load_generator_checkpoint
 from .two_tower_data import encode_batch, subset_evaluation
 from .two_tower_runtime import configure_threads, precision_mode
 from .two_tower_tensors import disk_shuffle
 
 
+GENERATOR_RECIPE = dict(grad_clip_norm=1.0, warmup_steps=2000,
+                        schedule='cosine', min_lr_ratio=0.1)
+
+
+def recipe_lr_multiplier(step, total_steps, recipe):
+    warmup = recipe['warmup_steps']
+    if step <= warmup or total_steps <= warmup:
+        return min(step, warmup) / warmup
+    fraction = (min(step, total_steps) - warmup) / (total_steps - warmup)
+    floor = recipe['min_lr_ratio']
+    return floor + (1 - floor) * (1 + math.cos(math.pi * fraction)) / 2
+
+
 class GeneratorSession:
     def __init__(self, dataset, config, device, output, *, identity, precision='fp32',
-                 positions=None, resume=None):
+                 positions=None, resume=None, recipe=None, input_norm=False):
         self.dataset, self.config, self.device = dataset, config, device
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=False)
@@ -38,8 +54,17 @@ class GeneratorSession:
         random.seed(config.seed)
         np.random.seed(config.seed % (2**32))
         torch.manual_seed(config.seed)
-        self.model = GeneratorModel(config).to(device)
+        self.input_norm = input_norm
+        self.model = GeneratorModel(config, input_norm=input_norm).to(device)
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=config.learning_rate)
+        self.recipe = recipe
+        self.scheduler = None
+        if recipe is not None:
+            steps_per_epoch = math.ceil(self.epoch_targets / config.batch_size)
+            total_steps = config.epochs * steps_per_epoch
+            # LambdaLR starts at index zero. The first optimizer update is step one.
+            self.scheduler = torch.optim.lr_scheduler.LambdaLR(
+                self.optimizer, lambda completed: recipe_lr_multiplier(completed + 1, total_steps, recipe))
         self.manager = CheckpointManager(self.output / 'checkpoints')
         self.rng = np.random.default_rng(config.seed)
         self.order = self.shuffle_before = None
@@ -48,8 +73,16 @@ class GeneratorSession:
         self.progress = dict(best=-float('inf'), bad=0, epochs=[], validation_sid_loss=[])
         self.best_payload = None
         if resume is not None:
-            saved = self.manager.restore(resume, self.model, self.optimizer)
+            def validate_input_norm(saved):
+                if saved['training_state'].get('input_norm', False) != input_norm:
+                    raise ValueError('generator checkpoint input_norm differs')
+
+            saved = self.manager.restore(resume, self.model, self.optimizer,
+                                         scheduler=self.scheduler, generator=True,
+                                         validate_state=validate_input_norm)
             state = saved['training_state']
+            if state.get('recipe') != self.recipe:
+                raise ValueError('generator checkpoint training recipe differs')
             if (state['identity'] != identity or saved['config'] != asdict(config)
                     or state['precision'] != precision or state['epoch_targets'] != self.epoch_targets):
                 raise ValueError('generator checkpoint configuration or input identity differs')
@@ -58,6 +91,11 @@ class GeneratorSession:
             self.shuffle_before = saved['shuffle']['before']
             self.rng.bit_generator.state = saved['shuffle']['after']
             self.records, self.progress = state['records'], state['progress']
+            for epoch in self.progress['epochs']:
+                for route in epoch['supply'].values():
+                    for values in route.values():
+                        for key in ('p10', 'p50', 'p90'):
+                            values[key] = float(values[key])
             self.best_payload = state['best_payload']
             if self.best_payload is None and saved['is_best']:
                 self.best_payload = torch.from_numpy(np.memmap(resume, dtype=np.uint8, mode='c'))
@@ -91,13 +129,23 @@ class GeneratorSession:
         if not np.isfinite([loss, sid_loss, dense_loss]).all():
             raise ValueError('nonfinite generator loss')
         total.backward()
+        if self.recipe is None:
+            grad_norm = torch.nn.utils.get_total_norm(
+                [parameter.grad for parameter in self.model.parameters() if parameter.grad is not None])
+        else:
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.recipe['grad_clip_norm'],
+                                                       error_if_nonfinite=True)
+        lr = self.optimizer.param_groups[0]['lr']
         self.optimizer.step()
+        if self.scheduler is not None:
+            self.scheduler.step()
         self.cursor += len(selected)
         self.global_step += 1
+        grad_norm = float(grad_norm)
         row = dict(epoch=self.epoch + 1, step=self.global_step, loss=loss,
                    sid_loss=sid_loss, dense_loss=dense_loss, targets=len(selected),
                    assembly_seconds=prepared - started, seconds=time.perf_counter() - started,
-                   epoch_finished=self.cursor == self.epoch_targets)
+                   epoch_finished=self.cursor == self.epoch_targets, grad_norm=grad_norm, lr=lr)
         self.records.append(row)
         return row
 
@@ -107,9 +155,13 @@ class GeneratorSession:
         state = dict(identity=self.identity, precision=self.precision, epoch_targets=self.epoch_targets,
                      records=self.records, progress=self.progress,
                      best_payload=None if is_best else self.best_payload)
+        if self.recipe is not None:
+            state['recipe'] = self.recipe
+        if self.input_norm:
+            state['input_norm'] = True
         saved = self.manager.save(self.model, self.optimizer, epoch=self.epoch + 1,
                                   step=self.global_step, config=self.config, structure='generator',
-                                  is_best=is_best, training_state=state,
+                                  is_best=is_best, training_state=state, scheduler=self.scheduler,
                                   shuffle=dict(before=self.shuffle_before,
                                                after=self.rng.bit_generator.state, cursor=self.cursor))
         if is_best:
@@ -161,10 +213,11 @@ def make_ranker(dataset, settings, *, ties=None):
 
 
 def config_from_plan(run, sid, vectors):
-    return GeneratorConfig(size=sid.size, vector_dim=vectors.full.shape[1],
-                           history_mode=run['history_mode'], shared_head=run['shared_head'],
-                           seed=run['seed'], epochs=run['epochs'], patience=run['patience'],
-                           batch_size=run.get('batch_size', GeneratorConfig.batch_size))
+    config_type = LazyGeneratorConfig if run.get('architecture') == 'lazy_decoder' else GeneratorConfig
+    return config_type(size=sid.size, vector_dim=vectors.full.shape[1],
+                       history_mode=run['history_mode'], shared_head=run['shared_head'],
+                       seed=run['seed'], epochs=run['epochs'], patience=run['patience'],
+                       batch_size=run.get('batch_size', GeneratorConfig.batch_size))
 
 
 def validation_examples(data, limit=256):
@@ -181,11 +234,61 @@ def validation_examples(data, limit=256):
     return examples
 
 
-def validation_loss(session, examples, batch_size):
+@contextmanager
+def first_layer_logits(model, logits):
+    sides = ('encoder', 'decoder')
+    logits.update({side + '0_max_logit': None for side in sides})
+    if model.transformer is None:
+        yield
+        return
+    active = None
+    original = tiger_arch.sdpa
+
+    def start(key):
+        def before(_module, _args):
+            nonlocal active
+            active = key
+        return before
+
+    def after(_module, _args, _result):
+        nonlocal active
+        active = None
+
+    def measure(q, k, v, mask, dropout, is_causal):
+        if active is not None:
+            with torch.no_grad(), torch.autocast(device_type=q.device.type, enabled=False):
+                scores = (q.double() @ k.double().transpose(-2, -1)).abs()
+                if mask is not None:
+                    blocked = ~mask if mask.dtype == torch.bool else mask.isneginf()
+                    scores.masked_fill_(blocked, 0)
+                if is_causal:
+                    blocked = torch.ones(scores.shape[-2:], device=scores.device, dtype=torch.bool).triu(1)
+                    scores.masked_fill_(blocked, 0)
+                peak = float(scores.amax()) / math.sqrt(q.shape[-1])
+                previous = logits[active]
+                logits[active] = peak if previous is None else max(peak, previous)
+        return original(q, k, v, mask, dropout, is_causal)
+
+    with ExitStack() as cleanup:
+        for side in sides:
+            layers = getattr(model.transformer, side).layers
+            if layers:
+                module = layers[0].self_attn
+                before = module.register_forward_pre_hook(start(side + '0_max_logit'))
+                following = module.register_forward_hook(after)
+                cleanup.callback(before.remove)
+                cleanup.callback(following.remove)
+        tiger_arch.sdpa = measure
+        cleanup.callback(setattr, tiger_arch, 'sdpa', original)
+        yield
+
+
+def validation_loss(session, examples, batch_size, *, logits=None):
     model, dataset, device = session.model, session.dataset, session.device
     model.eval()
     total = 0.
-    with torch.no_grad(), precision_mode(device, session.precision):
+    trace = first_layer_logits(model, logits) if logits is not None else nullcontext()
+    with trace, torch.no_grad(), precision_mode(device, session.precision):
         for start in range(0, len(examples), batch_size):
             events = examples[start:start + batch_size]
             users, items = map(np.asarray, zip(*events))
@@ -196,12 +299,27 @@ def validation_loss(session, examples, batch_size):
     return total / len(examples) if examples else None
 
 
+def training_finished(progress, *, epochs, patience):
+    return len(progress['epochs']) >= epochs or progress['bad'] >= patience
+
+
+def model_tensor_sha256(state):
+    digest = hashlib.sha256()
+    for name, tensor in sorted(state.items()):
+        digest.update(json.dumps((name, str(tensor.dtype), list(tensor.shape))).encode())
+        digest.update(tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
+    return digest.hexdigest()
+
+
 def fit_generator(dataset, config, device, output, *, identity, precision='fp32',
                   positions=None, eval_data=None, decode=None, resume=None,
                   checkpoint_every=1000, sid_eval_every=1000, external_scorer=None,
                   control=None, max_steps=0, query_batch_size=8, replicates=1000,
-                  early_beam_widths=(256, 256, 256)):
+                  early_beam_widths=(256, 256, 256), final_only=False, check_boundary=None, recipe=None,
+                  input_norm=False):
     output = Path(output)
+    if final_only and resume is None:
+        raise ValueError('final evaluation requires a completed training checkpoint')
     decode = decode or DecodeConfig()
     if decode.k == 1000 and decode.beam_widths[-1] < 1024:
         raise ValueError('formal K=1000 requires final beam width >=1024')
@@ -223,7 +341,12 @@ def fit_generator(dataset, config, device, output, *, identity, precision='fp32'
     early_ranker = make_ranker(dataset, early_decode)
     trie = PrefixTrie(dataset.sid.prefixes, dataset.sid.size, device)
     session = GeneratorSession(dataset, config, device, output, identity=identity,
-                               precision=precision, positions=positions, resume=resume)
+                               precision=precision, positions=positions, resume=resume, recipe=recipe,
+                               input_norm=input_norm)
+    stop_limits = dict(epochs=config.epochs, patience=config.patience)
+    if final_only and not training_finished(session.progress, **stop_limits):
+        raise ValueError('generator checkpoint training has not ended')
+
     def check(phase):
         return control is not None and control(session, phase)
 
@@ -234,8 +357,9 @@ def fit_generator(dataset, config, device, output, *, identity, precision='fp32'
     def record_sid_validation():
         records = session.progress['validation_sid_loss']
         if not records or records[-1]['step'] != session.global_step:
-            records.append(dict(step=session.global_step, targets=len(examples),
-                                loss=validation_loss(session, examples, query_batch_size)))
+            logits = {}
+            loss = validation_loss(session, examples, query_batch_size, logits=logits)
+            records.append(dict(step=session.global_step, targets=len(examples), loss=loss, **logits))
 
     def finish_epoch():
         record_sid_validation()
@@ -252,55 +376,72 @@ def fit_generator(dataset, config, device, output, *, identity, precision='fp32'
                                                 beam_widths=early_decode.beam_widths, supply=supply))
         return session.save(is_best=improved)
 
-    if check('training'):
-        return pause()
-    if (session.cursor == session.epoch_targets
-            and len(session.progress['epochs']) <= session.epoch):
-        saved = finish_epoch()
-        if check('training'):
-            return pause(saved)
-    while len(session.progress['epochs']) < config.epochs and session.progress['bad'] < config.patience:
-        if max_steps and session.global_step >= max_steps:
-            break
-        row = session.step()
+    latest = None
+    if not final_only:
         if check('training'):
             return pause()
-        if row['epoch_finished']:
-            if check('epoch_evaluation'):
-                return pause()
+        if (session.cursor == session.epoch_targets
+                and len(session.progress['epochs']) <= session.epoch):
             saved = finish_epoch()
             if check('training'):
                 return pause(saved)
-        else:
-            if sid_eval_every and session.global_step % sid_eval_every == 0:
-                record_sid_validation()
-            if checkpoint_every and session.global_step % checkpoint_every == 0:
-                session.save()
-    latest = session.save()
+        while not training_finished(session.progress, **stop_limits):
+            if max_steps and session.global_step >= max_steps:
+                break
+            row = session.step()
+            if check('training'):
+                return pause()
+            if row['epoch_finished']:
+                if check('epoch_evaluation'):
+                    return pause()
+                saved = finish_epoch()
+                if check('training'):
+                    return pause(saved)
+            else:
+                if sid_eval_every and session.global_step % sid_eval_every == 0:
+                    record_sid_validation()
+                if checkpoint_every and session.global_step % checkpoint_every == 0:
+                    session.save()
+        latest = session.save()
     if check('final_evaluation'):
+        if final_only:
+            return dict(status='paused', steps=session.global_step)
         return pause(latest)
-    record_sid_validation()
+    final_started = time.perf_counter()
+    if not final_only:
+        record_sid_validation()
     best = session.manager.best
-    if best is None and not max_steps:
+    if best is None and (final_only or not max_steps):
         raise ValueError('no epoch produced a valid early-stop score')
     checkpoint = best or latest
-    weights = torch.load(checkpoint, weights_only=True, map_location='cpu', mmap=True)
+    weights = load_generator_checkpoint(checkpoint, mmap=True)
     session.model.load_state_dict(weights['model'])
     del weights
+    recovery = {}
+    if final_only:
+        recovery = dict(new_training_steps=0, imported_best_sha256=sha256_file(checkpoint),
+                        evaluated_model_sha256=model_tensor_sha256(session.model.state_dict()))
+    if check_boundary is not None:
+        check_boundary()
     ranker = make_ranker(dataset, decode, ties=early_ranker.ties)
     routes = ('full_sid',) if decode.ranking == 'beam_product' else ROUTES
     rankings, counts = predict(session.model, dataset, eval_data, ranker, decode, device, precision,
                                external_query=external_scorer, trie=trie,
-                               query_batch_size=query_batch_size, routes=routes)
+                               query_batch_size=query_batch_size, routes=routes,
+                               trace_batch=None if check_boundary is None else lambda _: check_boundary())
     evaluate_predictions(eval_data, rankings, dataset.catalog.groups, replicates=replicates, k=decode.k,
-                         output=output / 'evaluation')
+                         output=output / 'evaluation', check_boundary=check_boundary)
     result = dict(status='complete', best_checkpoint=str(checkpoint.relative_to(output)),
                   checkpoint_source='early_stop_best' if best else 'latest_smoke_step',
                   steps=session.global_step, epochs=session.progress['epochs'],
                   validation_sid_loss=session.progress['validation_sid_loss'],
                   decode=asdict(decode), candidates=counts, queries=len(eval_data.user_ids),
                   supply=supply_summary(rankings, report_ks(decode.k)),
-                  config=asdict(config), precision=precision, identity=identity)
+                  config=asdict(config), precision=precision, identity=identity, **recovery)
+    if recipe is not None:
+        result.update(recipe=recipe, final_evaluation_seconds=time.perf_counter() - final_started)
+    if input_norm:
+        result['input_norm'] = True
     write_receipt(output / 'generator_summary.json', result)
     return result
 

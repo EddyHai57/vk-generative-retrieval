@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sys
 import threading
 import time
 import traceback
@@ -54,11 +55,24 @@ def validate_generator_entry(run):
     required = {'id', 'kind', 'seed', 'epochs', 'patience', 'precision', 'history_mode',
                 'shared_head', 'sid_bundle', 'sid_sha256', 'item_vectors', 'item_vectors_sha256'}
     external = {'external_checkpoint', 'external_checkpoint_sha256'}
-    optional = {'batch_size', 'decode', 'early_beam_widths'} | external
+    optional = {'architecture', 'batch_size', 'decode', 'early_beam_widths', 'recipe', 'input_norm'} | external
     if required - set(run) or set(run) - required - optional:
         raise ValueError('generator run has missing or unknown fields')
+    if 'recipe' in run:
+        from .generator_training import GENERATOR_RECIPE
+
+        recipe = run['recipe']
+        if (type(recipe) is not dict or recipe != GENERATOR_RECIPE
+                or any(type(recipe[key]) is not type(value)
+                       for key, value in GENERATOR_RECIPE.items())):
+            raise ValueError('invalid generator training recipe')
     if run['history_mode'] not in ('event', 'tiger', 'event_no_feedback') or type(run['shared_head']) is not bool:
         raise ValueError('invalid generator history mode or shared head')
+    if run.get('architecture', 'encoder_decoder') not in ('encoder_decoder', 'lazy_decoder'):
+        raise ValueError('invalid generator architecture')
+    input_norm = run.get('input_norm', False)
+    if type(input_norm) is not bool or (input_norm and run.get('architecture') == 'lazy_decoder'):
+        raise ValueError('input_norm must be boolean and requires the encoder-decoder architecture')
     if run['shared_head'] and external & set(run) or not run['shared_head'] and external - set(run):
         raise ValueError('shared head off requires an external checkpoint and SHA256')
     path_fields = ['sid_bundle', 'item_vectors'] + (['external_checkpoint'] if not run['shared_head'] else [])
@@ -169,8 +183,9 @@ def queue_status(root):
 
 
 def write_step_log(output, records):
+    fields = list(dict.fromkeys(field for row in records for field in row))
     with (output / 'training_steps.csv').open('x', newline='') as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(records[0]))
+        writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         writer.writerows(records)
 
@@ -211,16 +226,62 @@ def publish_result(run_root, attempt, result, cold, identity, stop_requested, *,
     return True
 
 
-def train_generator_run(args, run, run_root, attempt, progress, identity):
+class FinalEvaluationPaused(Exception):
+    pass
+
+
+def generator_identity(run, identity):
+    return dict(data_sha256=identity['data_sha256'], sid_sha256=run['sid_sha256'],
+                item_vectors_sha256=run['item_vectors_sha256'], plan_sha256=identity['plan_sha256'],
+                external_checkpoint_sha256=run.get('external_checkpoint_sha256'))
+
+
+def prepare_final_eval(args, run, identity):
+    from .generator_training import training_finished
+    from .two_tower_checkpoint import load_generator_checkpoint
+
+    checkpoint = args.checkpoint.resolve(strict=True)
+    run_root = checkpoint.parents[2]
+    if (checkpoint.parent.name != 'checkpoints' or run_root.name != run['id']
+            or run_root.parent.name != 'runs'):
+        raise ValueError('checkpoint must belong to the selected run in the original queue')
+    original = run_root.parent.parent
+    queue = args.queue.resolve()
+    if queue == original or original in queue.parents or queue.exists():
+        raise ValueError('final evaluation requires a new queue outside the original queue')
+    binding = json.loads((original / 'queue-plan.json').read_text())
+    if any(binding[key] != identity[key] for key in ('plan_sha256', 'data_sha256')):
+        raise ValueError('final evaluation requires the original plan and dataset')
+    saved = load_generator_checkpoint(checkpoint, mmap=True)
+    state = saved['training_state']
+    if state['identity'] != generator_identity(run, identity) or state['precision'] != run['precision']:
+        raise ValueError('generator checkpoint configuration or input identity differs')
+    if state.get('recipe') != run.get('recipe'):
+        raise ValueError('generator checkpoint training recipe differs')
+    if state.get('input_norm', False) != run.get('input_norm', False):
+        raise ValueError('generator checkpoint input_norm differs')
+    if not training_finished(state['progress'], epochs=run['epochs'], patience=run['patience']):
+        raise ValueError('generator checkpoint training has not ended')
+    return (dict(training_git_commit=binding['git_commit'],
+                 evaluation_git_commit=identity['git_commit'],
+                 recovery_checkpoint=str(checkpoint),
+                 recovery_checkpoint_sha256=sha256_file(checkpoint)),
+            saved['step'])
+
+
+def train_generator_run(args, run, run_root, attempt, progress, identity, recovery=None):
     from .generator_data import GeneratorData, ItemVectors, SIDBundle
     from .generator_decode import DecodeConfig
     from .generator_training import config_from_plan, external_query, fit_generator
 
-    checkpoint = latest_checkpoint(run_root)
+    final_only = recovery is not None
+    recipe = run.get('recipe')
+    checkpoint = args.checkpoint if final_only else latest_checkpoint(run_root)
     progress.detail = dict(progress.detail, current_run=run['id'], phase='loading',
                            epoch=None, step=None, remaining_training_seconds=None,
                            recent_targets_per_second=None, attempt=attempt.name,
-                           resumed_from=checkpoint.relative_to(run_root).as_posix() if checkpoint else None)
+                           resumed_from=(recovery['recovery_checkpoint'] if final_only else
+                                         checkpoint.relative_to(run_root).as_posix() if checkpoint else None))
     sid = SIDBundle(run['sid_bundle'], expected_sha256=run['sid_sha256'])
     vectors = ItemVectors(run['item_vectors'], expected_sha256=run['item_vectors_sha256'])
     dataset = GeneratorData(args.dataset, sid, vectors, device=args.device,
@@ -235,18 +296,29 @@ def train_generator_run(args, run, run_root, attempt, progress, identity):
     def control(session, phase):
         stop = progress.update_session(session, phase)
         if not stop and phase == 'final_evaluation':
+            if final_only:
+                progress.detail = dict(progress.detail, remaining_training_seconds=0.)
             write_step_log(attempt, session.records)
         return stop
 
-    result = fit_generator(dataset, config, args.device, attempt,
-        identity=dict(data_sha256=identity['data_sha256'], sid_sha256=sid.sha256,
-                      item_vectors_sha256=vectors.sha256, plan_sha256=identity['plan_sha256'],
-                      external_checkpoint_sha256=run.get('external_checkpoint_sha256')),
-        precision=run['precision'], resume=checkpoint, checkpoint_every=args.checkpoint_every,
-        external_scorer=scorer, control=control, decode=DecodeConfig(**run.get('decode', {})),
-        early_beam_widths=run.get('early_beam_widths', (256, 256, 256)))
+    def check_boundary():
+        if progress.stop_reason() is not None:
+            raise FinalEvaluationPaused
+
+    try:
+        result = fit_generator(dataset, config, args.device, attempt,
+            identity=generator_identity(run, identity),
+            precision=run['precision'], resume=checkpoint, checkpoint_every=args.checkpoint_every,
+            external_scorer=scorer, control=control, decode=DecodeConfig(**run.get('decode', {})),
+            early_beam_widths=run.get('early_beam_widths', (256, 256, 256)),
+            final_only=final_only, recipe=recipe, input_norm=run.get('input_norm', False),
+            check_boundary=check_boundary if final_only or recipe is not None else None)
+    except FinalEvaluationPaused:
+        return 'paused', None
     if result['status'] == 'paused' or progress.stop_reason() is not None:
         return 'paused', None
+    if final_only:
+        result.update(recovery)
     result['effective_data_placement'] = 'cpu_memmap'
     return result, None
 
@@ -301,7 +373,9 @@ def run_queue(args):
 
     from .two_tower_runtime import configure_threads
 
-    if args.device == 'cuda' and (not torch.cuda.is_available() or torch.cuda.device_count() != 1):
+    final_only = args.command == 'eval-final'
+    dry_run = final_only and args.dry_run
+    if not dry_run and args.device == 'cuda' and (not torch.cuda.is_available() or torch.cuda.device_count() != 1):
         raise ValueError('the queue requires exactly one visible CUDA card')
     if args.device == 'cpu' and (args.data_placement == 'cuda' or args.gpu_hours is not None):
         raise ValueError('CUDA data and GPU-hour limits require a CUDA run')
@@ -311,13 +385,31 @@ def run_queue(args):
         raise ValueError('checkpoint interval must be positive')
     plan = load_plan(args.plan, args.device)
     limits = configure_threads(args.threads)
-    source = code_manifest(Path(__file__).resolve().parents[2])
+    source_root = Path(__file__).resolve().parents[2]
+    source = code_manifest(source_root)
+    deployed_manifest = source_root / 'lsvd-source-manifest.json'
+    if deployed_manifest.is_file() and (final_only or any('recipe' in run for run in plan)):
+        deployed = json.loads(deployed_manifest.read_text())
+        if deployed['source_sha256'] != source['source_sha256']:
+            raise ValueError('running source differs from the deployment manifest')
+        source['git_commit'] = deployed['git_commit']
     identity = dict(plan_sha256=sha256_file(args.plan), data_sha256=sha256_file(args.dataset / 'manifest.json'),
                     source_sha256=source['source_sha256'], git_commit=source['git_commit'],
                     device=args.device, data_placement=args.data_placement,
                     checkpoint_every=args.checkpoint_every, threads=limits['configured_threads'])
+    recovery = None
+    if final_only:
+        plan = [run for run in plan if run['id'] == args.run_id and run.get('kind') == 'generator']
+        if not plan:
+            raise ValueError('run ID must name a generator in the original plan')
+        recovery, step = prepare_final_eval(args, plan[0], identity)
+        if dry_run:
+            print(json.dumps(dict(action='dry_run', argv=sys.orig_argv, run_id=args.run_id,
+                                  step=step, **identity, **recovery)))
+            return 0
+        identity.update(recovery, run_id=args.run_id)
     root = args.queue
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=not final_only)
     with (root / 'queue.lock').open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         binding = root / 'queue-plan.json'
@@ -354,8 +446,11 @@ def run_queue(args):
                 path = run_root / (attempt.name + '.log')
                 with path.open('x', buffering=1) as log, redirect_stdout(log):
                     try:
-                        execute = train_generator_run if generator else train_run
-                        result, cold = execute(args, run, run_root, attempt, progress, identity)
+                        if generator:
+                            result, cold = train_generator_run(
+                                args, run, run_root, attempt, progress, identity, recovery)
+                        else:
+                            result, cold = train_run(args, run, run_root, attempt, progress, identity)
                     except Exception:
                         traceback.print_exc(file=log)
                         raise
@@ -367,10 +462,17 @@ def run_queue(args):
                                       progress.stop_reason, generator=generator):
                     progress.detail = dict(progress.detail, status='paused', reason=progress.stop_reason())
                     break
+                if final_only:
+                    verified = verify_results(run_root / 'results', formal=True, generator=True)
+                    print(json.dumps(dict(status=verified['status'], files=len(verified['files']),
+                                          manifest_sha256=verified['manifest_sha256'])), flush=True)
                 print('complete', run['id'], flush=True)
             else:
-                progress.detail = dict(status='complete', current_run=None, epoch=None, step=None,
-                                       remaining_training_seconds=0.)
+                if final_only:
+                    progress.detail = dict(progress.detail, status='complete')
+                else:
+                    progress.detail = dict(status='complete', current_run=None, epoch=None, step=None,
+                                           remaining_training_seconds=0.)
             if progress.detail['status'] == 'running':
                 progress.detail = dict(progress.detail, status='paused', reason=progress.stop_reason())
         except Exception:
@@ -390,14 +492,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     run = sub.add_parser('run')
-    run.add_argument('--plan', type=Path, required=True)
-    run.add_argument('--dataset', type=Path, required=True)
-    run.add_argument('--queue', type=Path, required=True)
-    run.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
-    run.add_argument('--data-placement', choices=['cpu', 'cuda'], default='cpu')
-    run.add_argument('--threads', type=int)
-    run.add_argument('--checkpoint-every', type=int, default=1000)
-    run.add_argument('--gpu-hours', type=float)
+    final_eval = sub.add_parser('eval-final')
+    for command in (run, final_eval):
+        command.add_argument('--plan', type=Path, required=True)
+        command.add_argument('--dataset', type=Path, required=True)
+        command.add_argument('--queue', type=Path, required=True)
+        command.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
+        command.add_argument('--data-placement', choices=['cpu', 'cuda'], default='cpu')
+        command.add_argument('--threads', type=int)
+        command.add_argument('--checkpoint-every', type=int, default=1000)
+        command.add_argument('--gpu-hours', type=float)
+    final_eval.add_argument('--run-id', required=True)
+    final_eval.add_argument('--checkpoint', type=Path, required=True)
+    final_eval.add_argument('--dry-run', action='store_true')
     status = sub.add_parser('status')
     status.add_argument('--queue', type=Path, required=True)
     args = parser.parse_args(argv)

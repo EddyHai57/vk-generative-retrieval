@@ -168,7 +168,7 @@ def supply_summary(predictions, ks):
             short = int(np.count_nonzero(available < k))
             values = np.minimum(available, k)
             quantiles = np.percentile(values, [10, 50, 90]) if len(values) else [None] * 3
-            by_k[k] = dict(zip(('p10', 'p50', 'p90'), quantiles),
+            by_k[k] = dict(zip(('p10', 'p50', 'p90'), map(float, quantiles)),
                            short_users=short, users=len(values),
                            short_fraction=short / len(values) if len(values) else None)
         result[route] = by_k
@@ -186,7 +186,7 @@ def first_prune_depth(code_keys, retained_levels, size):
 
 
 def evaluate_predictions(data, predictions, catalog_groups, *, replicates=1000, k=1000,
-                         output=None):
+                         output=None, check_boundary=None):
     """Split target labels while retaining the SDK's queries, catalog and history."""
     ids = data.items['item_id']
     target_rows = np.searchsorted(ids, data.targets['item_id'])
@@ -206,6 +206,8 @@ def evaluate_predictions(data, predictions, catalog_groups, *, replicates=1000, 
     for route, prediction in predictions.items():
         results[route] = {}
         for name, scope in slices.items():
+            if check_boundary is not None:
+                check_boundary()
             location = None if output is None else Path(output) / route / name
             results[route][name] = evaluate(scope, prediction, model_name=route,
                                            ks=ks, replicates=replicates, output_dir=location).metrics

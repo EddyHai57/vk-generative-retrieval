@@ -16,11 +16,14 @@ def api():
     return importlib.import_module("lsvd.generator_model")
 
 
-def model(api, mode="event", *, shared_head=True, decoder_layers=1, dropout=0.0):
+def model(api, mode="event", *, shared_head=True, decoder_layers=1, dropout=0.0,
+          architecture="encoder_decoder"):
     torch.manual_seed(4321)
-    config = api.GeneratorConfig(
+    config_type = api.LazyGeneratorConfig if architecture == "lazy_decoder" else api.GeneratorConfig
+    config = config_type(
         history_mode=mode, shared_head=shared_head, size=7, vector_dim=4,
-        d_model=8, heads=2, head_dim=5, encoder_layers=1, decoder_layers=decoder_layers,
+        d_model=8, heads=2, head_dim=5,
+        encoder_layers=0 if architecture == "lazy_decoder" else 1, decoder_layers=decoder_layers,
         ff=16, dropout=dropout,
     )
     return api.GeneratorModel(config).eval()
@@ -51,7 +54,8 @@ def test_encoder_dispatch_keeps_the_frozen_history_lengths(api):
 
 
 @pytest.mark.parametrize("mode", ["event", "tiger", "event_no_feedback"])
-def test_padding_cannot_change_valid_context_or_dense_query(api, mode):
+@pytest.mark.parametrize("architecture", ["encoder_decoder", "lazy_decoder"])
+def test_padding_cannot_change_valid_context_or_dense_query(api, mode, architecture):
     original = history([[True, False, False], [True, True, True]])
     changed = {name: value.clone() for name, value in original.items()}
     for name in ("codes", "place", "gap", "position"):
@@ -59,7 +63,7 @@ def test_padding_cannot_change_valid_context_or_dense_query(api, mode):
     for name in ("cold", "feedback", "ratio"):
         changed[name][0, 1:] = float("nan")
 
-    generator = model(api, mode)
+    generator = model(api, mode, architecture=architecture)
     first_memory, first_padding = generator.encode(original)
     second_memory, second_padding = generator.encode(changed)
     torch.testing.assert_close(first_padding, second_padding)
@@ -124,8 +128,9 @@ def test_content_and_context_survive_the_event_ablation(api, feature):
             torch.testing.assert_close(memory, modified_memory, rtol=0, atol=0)
 
 
-def test_teacher_forcing_matches_autoregressive_prefixes(api):
-    generator = model(api)
+@pytest.mark.parametrize("architecture", ["encoder_decoder", "lazy_decoder"])
+def test_teacher_forcing_matches_autoregressive_prefixes(api, architecture):
+    generator = model(api, architecture=architecture)
     batch = history([[True, True], [True, False]])
     memory, padding = generator.encode(batch)
     target_codes = torch.tensor([[0, 2, 4], [0, 2, 3]])
@@ -148,8 +153,9 @@ def test_teacher_forcing_matches_autoregressive_prefixes(api):
 
 @pytest.mark.parametrize("mode", ["event", "tiger", "event_no_feedback"])
 @pytest.mark.parametrize("microbatch", [1, 2, 8, 128])
-def test_beam_scorer_matches_repeated_memory_logits(api, mode, microbatch):
-    generator = model(api, mode, decoder_layers=2, dropout=0.4)
+@pytest.mark.parametrize("architecture", ["encoder_decoder", "lazy_decoder"])
+def test_beam_scorer_matches_repeated_memory_logits(api, mode, microbatch, architecture):
+    generator = model(api, mode, decoder_layers=2, dropout=0.4, architecture=architecture)
     source = history([[True, False, False], [False, False, False], [True, True, False]])
     memory, padding = generator.encode(source)
     score = generator.make_beam_scorer(memory, padding, hypothesis_batch_size=microbatch)
@@ -165,6 +171,41 @@ def test_beam_scorer_matches_repeated_memory_logits(api, mode, microbatch):
         assert actual.dtype == expected.dtype and actual.device == memory.device
         assert not actual.requires_grad
         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-5)
+
+
+def test_lazy_shared_head_reads_decoder_bos(api):
+    generator = model(api, architecture="lazy_decoder")
+    memory, padding = generator.encode(history([[True, True], [False, False]]))
+    prefix = torch.tensor([[1, 2], [3, 4]])
+    teacher_states = generator._decode_prefix(memory, padding, prefix)
+    expected = F.normalize(generator.dense_head(teacher_states[:, 0]).float(), dim=-1)
+    torch.testing.assert_close(generator.user_vector(memory, padding), expected)
+
+
+@pytest.mark.parametrize("mode", ["event", "tiger", "event_no_feedback"])
+def test_lazy_defaults_match_encoder_decoder_parameter_budget(api, mode):
+    baseline = api.GeneratorModel(api.GeneratorConfig(history_mode=mode))
+    lazy = api.GeneratorModel(api.LazyGeneratorConfig(history_mode=mode))
+    baseline_n = sum(p.numel() for p in baseline.parameters())
+    lazy_n = sum(p.numel() for p in lazy.parameters())
+    assert abs(lazy_n / baseline_n - 1) <= 0.10
+
+
+def test_lazy_decoder_learns_repeated_synthetic_targets(api):
+    torch.set_num_threads(1)
+    generator = model(api, architecture="lazy_decoder", shared_head=False).train()
+    batch = history([[True, True], [True, True]])
+    targets = torch.tensor([[1, 2, 3], [1, 2, 3]])
+    optimizer = torch.optim.AdamW(generator.parameters(), lr=generator.config.learning_rate)
+    with torch.no_grad():
+        initial = generator.sid_loss(batch, targets).item()
+    for _ in range(50):
+        optimizer.zero_grad()
+        generator.sid_loss(batch, targets).backward()
+        optimizer.step()
+    with torch.no_grad():
+        final = generator.sid_loss(batch, targets).item()
+    assert final < initial
 
 
 def test_beam_scorer_projects_each_memory_once_per_decoder_layer(api, monkeypatch):

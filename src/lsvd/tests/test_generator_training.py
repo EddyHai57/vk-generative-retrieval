@@ -9,7 +9,13 @@ import torch
 
 class GeneratorSessionTests(unittest.TestCase):
     def test_resume_replays_same_losses_and_model(self):
-        from lsvd.generator_model import GeneratorConfig
+        self._assert_resume("encoder_decoder")
+
+    def test_lazy_resume_replays_same_losses_and_model(self):
+        self._assert_resume("lazy_decoder")
+
+    def _assert_resume(self, architecture):
+        from lsvd import generator_model
         from lsvd.generator_training import GeneratorSession
         from lsvd.two_tower_tensors import PositiveIndex
 
@@ -29,8 +35,11 @@ class GeneratorSessionTests(unittest.TestCase):
                             torch.arange(count)), torch.full((count,), 1 / 12), torch.ones(count))
 
         torch.set_num_threads(1)
-        cfg = GeneratorConfig(size=4, vector_dim=4, d_model=16, heads=2, head_dim=8,
-                              encoder_layers=1, decoder_layers=1, ff=32, batch_size=3)
+        config_type = (generator_model.LazyGeneratorConfig if architecture == "lazy_decoder"
+                       else generator_model.GeneratorConfig)
+        cfg = config_type(size=4, vector_dim=4, d_model=16, heads=2, head_dim=8,
+                          encoder_layers=0 if architecture == "lazy_decoder" else 1,
+                          decoder_layers=1, ff=32, batch_size=3)
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             args = (Fixture(), cfg, 'cpu')
@@ -39,6 +48,11 @@ class GeneratorSessionTests(unittest.TestCase):
             first = GeneratorSession(*args, root / 'first', identity={'fixture': 1})
             actual = [first.step()['loss'] for _ in range(3)]
             checkpoint = first.save()
+            saved_config = torch.load(checkpoint, weights_only=True, map_location="cpu")["config"]
+            if architecture == "lazy_decoder":
+                self.assertEqual(saved_config["architecture"], architecture)
+            else:
+                self.assertNotIn("architecture", saved_config)
             second = GeneratorSession(*args, root / 'second', identity={'fixture': 1},
                                       resume=checkpoint)
             actual.extend(second.step()['loss'] for _ in range(3))
@@ -78,3 +92,21 @@ class GeneratorSessionTests(unittest.TestCase):
             plan = Path(folder) / 'plan.json'
             plan.write_text(json.dumps({'runs': [tower, generator]}))
             self.assertEqual(load_plan(plan, 'cpu'), [tower, generator])
+
+    def test_lazy_architecture_is_selected_from_queue_plan(self):
+        from types import SimpleNamespace
+        from lsvd.generator_training import config_from_plan
+        from lsvd.pre_rental_queue import load_plan
+
+        run = dict(id='lazy', kind='generator', seed=42, epochs=1, patience=3,
+                   precision='fp32', history_mode='event', shared_head=True,
+                   sid_bundle='sid', sid_sha256='a'*64, item_vectors='vectors',
+                   item_vectors_sha256='b'*64, architecture='lazy_decoder')
+        with tempfile.TemporaryDirectory() as folder:
+            plan = Path(folder) / 'plan.json'
+            plan.write_text(json.dumps({'runs': [run]}))
+            loaded, = load_plan(plan, 'cpu')
+        cfg = config_from_plan(loaded, SimpleNamespace(size=3),
+                               SimpleNamespace(full=np.empty((2, 4))))
+        self.assertEqual(cfg.architecture, 'lazy_decoder')
+        self.assertEqual((cfg.encoder_layers, cfg.decoder_layers), (0, 8))

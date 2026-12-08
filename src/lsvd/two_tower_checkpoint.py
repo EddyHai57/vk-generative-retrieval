@@ -31,6 +31,13 @@ def restore_rng(state):
         torch.cuda.set_rng_state_all([value.cpu() for value in state['cuda']])
 
 
+def load_generator_checkpoint(path, *, map_location='cpu', mmap=False):
+    # Older generator checkpoints stored NumPy float64 supply percentiles.
+    scalar_globals = [np._core.multiarray.scalar, np.dtype, np.dtypes.Float64DType]
+    with torch.serialization.safe_globals(scalar_globals):
+        return torch.load(path, map_location=map_location, weights_only=True, mmap=mmap)
+
+
 def _atomic_json(path, value):
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     with temporary.open('x') as handle:
@@ -110,12 +117,17 @@ class CheckpointManager:
         return target
 
     def restore(self, path, model, optimizer, *, scheduler=None, scaler=None,
-                map_location='cpu', timings=None):
+                map_location='cpu', timings=None, generator=False, validate_state=None):
         started = time.perf_counter()
-        state = torch.load(path, map_location=map_location, weights_only=True)
+        if generator:
+            state = load_generator_checkpoint(path, map_location=map_location)
+        else:
+            state = torch.load(path, map_location=map_location, weights_only=True)
         if timings is not None:
             timings['read_seconds'] = time.perf_counter() - started
         started = time.perf_counter()
+        if validate_state is not None:
+            validate_state(state)
         model.load_state_dict(state['model'])
         optimizer.load_state_dict(state['optimizer'])
         if scheduler is not None and state['scheduler'] is not None:

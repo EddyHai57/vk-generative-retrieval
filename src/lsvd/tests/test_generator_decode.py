@@ -35,6 +35,25 @@ def _logits(query, prefix):
     return ((1.0, 1.0, 1.0), (2.0, 2.0, 0.0), (4.0, 0.0, 0.0))[prefix[0]]
 
 
+def test_lazy_decoder_beam_returns_legal_full_codes():
+    from lsvd.generator_decode import PrefixTrie, beam_search
+    from lsvd.generator_model import GeneratorModel, LazyGeneratorConfig
+
+    bundle = _bundle()
+    config = LazyGeneratorConfig(history_mode="tiger", shared_head=False, size=bundle.size,
+                                  d_model=8, heads=2, head_dim=4, decoder_layers=2, ff=16)
+    model = GeneratorModel(config).eval()
+    history = dict(codes=torch.tensor([[[0, 0, 0]], [[2, 1, 0]]]),
+                   valid=torch.ones((2, 1), dtype=torch.bool))
+    memory, padding = model.encode(history)
+    score = model.make_beam_scorer(memory, padding, hypothesis_batch_size=3)
+    trie = PrefixTrie(bundle.prefixes, bundle.size, "cpu")
+    keys = beam_search(trie, score, batch_size=2, beam_width=2)[3].keys
+    assert keys.shape == (2, 2)
+    for row in keys.tolist():
+        assert set(row) <= {0, 1, 2, 9, 10, 21}
+
+
 @pytest.mark.parametrize(("width", "sizes"), [
     (1, (1, 1, 1)), (2, (2, 2, 2)), (8, (3, 3, 6)),
     ((1, 8, 2), (1, 1, 2)), ((3, 1, 8), (3, 1, 3)), ([2, 3, 1], (2, 2, 1)),
