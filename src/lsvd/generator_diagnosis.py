@@ -137,7 +137,7 @@ def diagnose(model, dataset, data, decode, device, precision, scorer, output, *,
 
                 target_slice = slice(*targets['offsets'][index:index + 2])
                 place = targets['place'][target_slice]
-                main = targets['main_positive'][target_slice] & ((place == 0) | (place == 1))
+                main = (targets['main_positive'][target_slice] != 0) & ((place == 0) | (place == 1))
                 labels = targets['item_id'][target_slice][main]
                 target_rows = np.searchsorted(sid.ids, labels)
                 keys = sid.bucket_keys[sid.item_bucket[target_rows]]

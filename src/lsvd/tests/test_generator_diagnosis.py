@@ -130,3 +130,11 @@ def test_oracle_caps_each_query_and_separates_pruning_from_ranking():
     assert result['oracle@200'] == (1 + 1 / 4) / 2
     assert result['full_sid_recall@200'] == (195 / 200) / 2
     assert result['oracle@200'] > result['full_sid_recall@200']
+
+
+def test_uint8_main_positive_mask_indexes_as_boolean():
+    main_positive = np.array([1], dtype=np.uint8)
+    place = np.array([0], dtype=np.uint8)
+    mask = (main_positive != 0) & ((place == 0) | (place == 1))
+    assert mask.dtype == np.bool_
+    assert np.array([42], dtype=np.int32)[mask].tolist() == [42]
