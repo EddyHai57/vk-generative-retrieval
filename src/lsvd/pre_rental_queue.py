@@ -31,7 +31,7 @@ def load_plan(path, device):
         generator = run.get('kind') == 'generator'
         if generator:
             validate_generator_entry(run)
-        elif set(run) - {'cold_loss_weight'} != {
+        elif set(run) - {'cold_loss_weight', 'use_weekly_stats', 'mns_negatives', 'corrected_logq'} != {
             'id', 'structure', 'seed', 'id_min_count', 'precision', 'epochs', 'patience',
         }:
             raise ValueError('each run requires id, structure, seed, id_min_count, precision, epochs and patience')
@@ -48,6 +48,11 @@ def load_plan(path, device):
             weight = run.get('cold_loss_weight', 0.0)
             if type(weight) not in (int, float) or not 0 <= weight <= sys.float_info.max:
                 raise ValueError(f'invalid cold_loss_weight in run {run["id"]}')
+            for name in ('use_weekly_stats', 'corrected_logq'):
+                if type(run.get(name, False)) is not bool:
+                    raise ValueError(f'invalid {name} in run {run["id"]}')
+            if 'mns_negatives' in run:
+                numeric.append(('mns_negatives', 0))
         for name, minimum in numeric:
             if type(run[name]) is not int or run[name] < minimum:
                 raise ValueError(f'invalid {name} in run {run["id"]}')
@@ -339,7 +344,10 @@ def train_run(args, run, run_root, attempt, progress, identity):
 
     config = TowerConfig(batch_size=1024, seed=run['seed'], id_min_count=run['id_min_count'],
                          epochs=run['epochs'], patience=run['patience'],
-                         cold_loss_weight=float(run.get('cold_loss_weight', 0.0)))
+                         cold_loss_weight=float(run.get('cold_loss_weight', 0.0)),
+                         use_weekly_stats=run.get('use_weekly_stats', False),
+                         mns_negatives=run.get('mns_negatives', 0),
+                         corrected_logq=run.get('corrected_logq', False))
     checkpoint = latest_checkpoint(run_root)
     progress.detail = dict(progress.detail, current_run=run['id'], phase='loading',
                            epoch=None, step=None, remaining_training_seconds=None,

@@ -2,7 +2,7 @@
 
 import argparse
 import csv
-from dataclasses import asdict, replace
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -14,7 +14,9 @@ import numpy as np
 import torch
 
 from .two_tower import TowerConfig, TwoTower, corrected_loss, user_hash
-from .two_tower_data import load_foundation, synthetic, encode_batch, subset_evaluation
+from .two_tower_data import (
+    load_foundation, synthetic, encode_batch, subset_evaluation, training_candidates,
+)
 from .two_tower_retrieval import (
     retrieve,
     official_rank_predictions,
@@ -150,7 +152,7 @@ def fit(
         torch.save(
             {
                 "model": model.state_dict(),
-                "config": asdict(effective),
+                "config": effective.to_dict(),
                 "structure": structure,
                 "epoch": epoch + 1,
             },
@@ -210,20 +212,22 @@ def training_step(model, catalog, store, config, device, optimizer, selected, *,
     from .two_tower_measure import region
     from .two_tower_tensors import PositiveBatch
 
-    batch, targets, positives, probability, weights = store.train_batch(selected, config, device)
+    batch, candidate_ids, positives, probability, weights = store.train_batch(selected, config, device)
     with region(timer, 'forward'):
         users = encode_batch(model, catalog, batch, device)
-        target_features = batch.get('target_features')
-        items = model.item(catalog.features(targets, device) if target_features is None
-                           else target_features)
+        features, candidate_groups = training_candidates(catalog, batch, candidate_ids, device)
+        items = model.item(features)
     with region(timer, 'mask'):
         if timer is not None and isinstance(positives, PositiveBatch):
-            positives = positives.allowed(targets)
+            positives = positives.allowed(candidate_ids)
     with region(timer, 'loss'):
         loss, skipped = corrected_loss(
-            users, items, torch.as_tensor(targets, dtype=torch.int64, device=device), positives,
+            users, items, torch.as_tensor(candidate_ids, dtype=torch.int64, device=device), positives,
             torch.as_tensor(probability, dtype=torch.float32, device=device),
             torch.as_tensor(weights, device=device), config.temperature,
+            candidate_groups=candidate_groups,
+            corrected_logq=config.corrected_logq,
+            uniform_expected_count=batch.get('uniform_expected_count'),
         )
     with region(timer, 'optimizer'):
         optimizer.zero_grad(set_to_none=True)
@@ -314,7 +318,7 @@ def evaluate_model(
     )
     summary = dict(
         structure=structure,
-        config=asdict(model.config),
+        config=model.config.to_dict(),
         epochs=epochs,
         trained_epochs=len(epochs),
         best_checkpoint=(str(best_path.relative_to(output))
@@ -382,22 +386,24 @@ def forward_only_preflight(catalog, store, data, config, structures, device, out
         user_structure, cross_layers = STRUCTURES[structure]
         effective = replace(config, cross_layers=cross_layers)
         model = TwoTower(catalog, effective, user_structure).to(device)
-        batch, targets, positives, probability, weights = store.train_batch(
+        batch, candidate_ids, positives, probability, weights = store.train_batch(
             selected, effective, device
         )
         with torch.no_grad():
             users = encode_batch(model, catalog, batch, device)
-            target_features = batch.get('target_features')
-            items = model.item(catalog.features(targets, device) if target_features is None
-                               else target_features)
+            features, candidate_groups = training_candidates(catalog, batch, candidate_ids, device)
+            items = model.item(features)
             loss, skips = corrected_loss(
                 users,
                 items,
-                torch.as_tensor(targets, dtype=torch.int64, device=device),
+                torch.as_tensor(candidate_ids, dtype=torch.int64, device=device),
                 positives,
                 torch.as_tensor(probability, dtype=torch.float32, device=device),
                 torch.as_tensor(weights, device=device),
                 effective.temperature,
+                candidate_groups=candidate_groups,
+                corrected_logq=effective.corrected_logq,
+                uniform_expected_count=batch.get('uniform_expected_count'),
             )
             model.eval()
             fixed = encode_batch(model, catalog, batch, device)
@@ -433,7 +439,7 @@ def forward_only_preflight(catalog, store, data, config, structures, device, out
         catalog_items=len(catalog.ids),
         train_targets=len(store.samples),
         queries=len(data.user_ids),
-        config=asdict(config),
+        config=config.to_dict(),
         models=records,
     )
     (output / "dry_run.json").write_text(json.dumps(record, indent=2))
@@ -472,6 +478,9 @@ def main(argv=None):
         p.add_argument("--threads", type=int)
         p.add_argument("--dry-run", action="store_true")
         p.add_argument("--use-rank", action="store_true")
+        p.add_argument("--use-weekly-stats", action="store_true")
+        p.add_argument("--mns-negatives", type=int, default=0)
+        p.add_argument("--corrected-logq", action="store_true")
         p.add_argument("--id-dropout", type=float, default=0.3)
         p.add_argument("--temperature", type=float, default=0.10)
         p.add_argument("--patience", type=int, default=3)
@@ -519,6 +528,9 @@ def main(argv=None):
         batch_size=args.batch_size,
         id_min_count=args.id_min_count,
         use_rank=args.use_rank,
+        use_weekly_stats=args.use_weekly_stats,
+        mns_negatives=args.mns_negatives,
+        corrected_logq=args.corrected_logq,
         id_dropout=args.id_dropout,
         temperature=args.temperature,
         patience=args.patience,
@@ -548,10 +560,11 @@ def main(argv=None):
     (args.output / "effective_config.json").write_text(
         json.dumps(
             dict(
-                config=asdict(config),
+                config=config.to_dict(),
                 arguments={
                     k: str(v) if isinstance(v, Path) else v
                     for k, v in vars(args).items()
+                    if k not in ("mns_negatives", "corrected_logq") or v
                 },
                 data=data_summary,
             ),
@@ -634,7 +647,7 @@ def main(argv=None):
     summary = dict(
         mode=args.command,
         data=data_summary,
-        config=asdict(config),
+        config=config.to_dict(),
         models=models,
         global_popularity=primary(global_result),
         official_rank=primary(rank_result),

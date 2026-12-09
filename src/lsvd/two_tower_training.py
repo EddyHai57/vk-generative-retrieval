@@ -18,19 +18,22 @@ from .two_tower_tensors import disk_shuffle
 
 
 def _dual_cold_step(model, catalog, store, config, device, optimizer, selected, *, timer=None):
-    batch, targets, positives, probability, weights = store.train_batch(selected, config, device)
+    batch, candidate_ids, positives, probability, weights = store.train_batch(selected, config, device)
     with region(timer, 'forward'):
         users = encode_batch(model, catalog, batch, device)
         features = batch['target_features']
         items = model.item(features)
         cold_items = model.item(features, cold=True)
     with region(timer, 'mask'):
-        item_ids = targets.to(dtype=torch.int64)
+        item_ids = candidate_ids.to(dtype=torch.int64)
         allowed = positives.allowed(item_ids)
     with region(timer, 'loss'):
         loss_args = (item_ids, allowed, probability, weights, config.temperature)
-        warm_loss, skipped = corrected_loss(users, items, *loss_args)
-        cold_loss, _ = corrected_loss(users, cold_items, *loss_args)
+        loss_options = dict(candidate_groups=batch.get('candidate_groups'),
+                            corrected_logq=config.corrected_logq,
+                            uniform_expected_count=batch.get('uniform_expected_count'))
+        warm_loss, skipped = corrected_loss(users, items, *loss_args, **loss_options)
+        cold_loss, _ = corrected_loss(users, cold_items, *loss_args, **loss_options)
         loss = warm_loss + config.cold_loss_weight * cold_loss
     with region(timer, 'optimizer'):
         optimizer.zero_grad(set_to_none=True)
@@ -78,7 +81,8 @@ class TensorTrainingSession:
             saved = self.manager.restore(resume, self.model, self.optimizer,
                                           scheduler=self.scheduler, scaler=self.scaler,
                                           map_location='cpu', timings=self.restore_timings)
-            saved_config = {'cold_loss_weight': 0.0, **saved['config']}
+            saved_config = {'cold_loss_weight': 0.0, 'use_weekly_stats': False,
+                            'mns_negatives': 0, 'corrected_logq': False, **saved['config']}
             if saved_config != asdict(self.config) or saved['structure'] != structure:
                 raise ValueError('checkpoint model configuration differs')
             state = saved['training_state']
@@ -163,7 +167,7 @@ class TensorTrainingSession:
             shuffle=dict(seed=self.config.seed, before=self.shuffle_before,
                          after=copy.deepcopy(self.order_rng.bit_generator.state),
                          cursor=self.cursor), scheduler=self.scheduler, scaler=self.scaler,
-            config=self.config, structure=self.structure, training_state=state,
+            config=self.config.to_dict(), structure=self.structure, training_state=state,
             is_best=is_best,
         )
 
@@ -277,7 +281,7 @@ def run_tensor_command(args, config):
     )
     identity = sha256_file(args.tensor_dataset / 'manifest.json')
     manifest = json.loads((args.tensor_dataset / 'manifest.json').read_text())
-    record = dict(config=asdict(config), data=manifest['counts'],
+    record = dict(config=config.to_dict(), data=manifest['counts'],
                    data_sha256=identity, precision=args.precision,
                    data_placement=args.data_placement)
     (args.output / 'effective_config.json').open('x').write(json.dumps(record, indent=2))

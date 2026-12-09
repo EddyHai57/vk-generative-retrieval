@@ -304,7 +304,7 @@ def two_tower_case(args):
                                training_target_positions=config.batch_size,
                                catalog_items=len(catalog.ids), id_min_count=config.id_min_count)
     result['data_placement'] = spec['data_placement']
-    result['tower_config'] = config.__dict__
+    result['tower_config'] = config.to_dict()
     result['warmup_steps'] = args.warmup
     result['measurement_steps'] = args.steps
     result['timings_seconds']['load'] = time.perf_counter()-started
@@ -367,7 +367,7 @@ def two_tower_case(args):
                              data_placement='cuda', batch_size=1024)):
         path = args.output / 'reference-model.pt'
         with path.open('xb') as handle:
-            torch.save(dict(model=session.model.state_dict(), config=config.__dict__,
+            torch.save(dict(model=session.model.state_dict(), config=config.to_dict(),
                              probe_updates=session.global_step), handle)
         result.update(reference_sha256=sha256_file(path),
                       reference_probe_updates=session.global_step)
@@ -646,7 +646,7 @@ def evaluate(args):
     if reference is not None:
         path, probe_updates = reference
         saved = torch.load(path, weights_only=True, map_location='cpu')
-        if saved['config'] != config.__dict__ or saved['probe_updates'] != probe_updates:
+        if saved['config'] != config.to_dict() or saved['probe_updates'] != probe_updates:
             raise ValueError('reference model configuration or update count differs from primary causal probe')
         model.load_state_dict(saved['model'])
         model_source = 'trained_primary_causal_bf16_min20_cuda'

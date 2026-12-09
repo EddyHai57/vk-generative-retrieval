@@ -4,7 +4,7 @@ The loss adapts vkgr.retrieval_negatives at c4e4eb8c. No scheduler or run gates.
 DCN-V2's full-matrix recurrence is independently implemented from its equation.
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 
 import numpy as np
@@ -41,6 +41,16 @@ class TowerConfig:
     shuffle_balanced_batches: bool = False
     shuffle_all_targets: bool = False
     cold_loss_weight: float = 0.0
+    use_weekly_stats: bool = False
+    mns_negatives: int = 0
+    corrected_logq: bool = False
+
+    def to_dict(self):
+        values = asdict(self)
+        for name in ("use_weekly_stats", "mns_negatives", "corrected_logq"):
+            if not values[name]:
+                del values[name]
+        return values
 
 
 def user_hash(user_id, seed=2026111801):
@@ -91,6 +101,9 @@ class ItemTower(nn.Module):
         self.output = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, d))
         initialize_embeddings(self, config.embedding_init_std)
         self.cross = nn.ModuleList(nn.Linear(d, d) for _ in range(config.cross_layers))
+        if config.use_weekly_stats:
+            self.author_stats = nn.Linear(4, d, bias=False)
+            self.item_stats = nn.Linear(4, d, bias=False)
 
     def forward(self, features, *, cold=False):
         indices = features["id_index"]
@@ -113,6 +126,9 @@ class ItemTower(nn.Module):
         if self.ranks is not None:
             rank = torch.where(drop, torch.zeros_like(indices), features["rank_bucket"])
             x = x + self.ranks(rank)
+        if self.config.use_weekly_stats:
+            x = x + self.author_stats(features["author_stats"])
+            x = x + self.item_stats(features["item_stats"].masked_fill(drop.unsqueeze(-1), 0))
         origin = x
         for layer in self.cross:
             x = origin * layer(x) + x
@@ -274,19 +290,39 @@ class UserTower(nn.Module):
 
 
 def corrected_loss(
-    users, items, item_ids, positive_sets, probabilities, weights, temperature
+    users, items, item_ids, positive_sets, probabilities, weights, temperature,
+    *, candidate_groups=None, corrected_logq=False, uniform_expected_count=None,
 ):
-    """Natural target-frequency Q, row weights, and full train-positive masking."""
+    """Score one target column per query, followed by optional uniform columns."""
     from .two_tower_tensors import PositiveBatch, PositiveIndex
     from .two_tower_runtime import precision_mode
 
     with precision_mode(users.device, 'fp32'):
-        scores = (
-            F.normalize(users.float(), dim=-1)
-            @ F.normalize(items.float(), dim=-1).T
-            / temperature
-        )
-        scores = scores - probabilities.to(scores.device, dtype=torch.float32).log()[None, :]
+        users = F.normalize(users.float(), dim=-1)
+        items = F.normalize(items.float(), dim=-1)
+        if candidate_groups is None:
+            scores = users @ items.T
+        else:
+            # A query scores every candidate against its own T-1 snapshot.
+            scores = torch.cat([users[group] @ vectors.T
+                                for group, vectors in zip(candidate_groups, items)])
+            scores = scores[torch.cat(candidate_groups).argsort()]
+        scores = scores / temperature
+        labels = torch.arange(len(users), device=scores.device)
+        probabilities = probabilities.to(scores.device, dtype=torch.float32)
+        if corrected_logq or uniform_expected_count is not None:
+            # Correct sampled columns by their expected multiplicity B*q_i + M*q_unif(i).
+            # q_unif is 1/N_valid inside the pool and zero elsewhere. The designated
+            # positive is given by the query, so its logit keeps its original score.
+            expected_count = len(users) * probabilities
+            if uniform_expected_count is not None:
+                expected_count = expected_count + uniform_expected_count.to(scores.device)
+            positive_scores = scores[labels, labels]
+            log_expected_count = expected_count.clamp_min(torch.finfo(scores.dtype).tiny).log()
+            scores = scores - log_expected_count[None, :]
+            scores[labels, labels] = positive_scores
+        else:
+            scores = scores - probabilities.log()[None, :]
         if isinstance(positive_sets, torch.Tensor) and positive_sets.dtype == torch.bool:
             mask = positive_sets.to(scores.device)
         else:
@@ -295,7 +331,6 @@ def corrected_loss(
                     torch.arange(len(users), device=scores.device)
                 )
             mask = positive_sets.allowed(item_ids).to(scores.device)
-        labels = torch.arange(len(users), device=scores.device)
         valid = mask.sum(1) > 1
         if not valid.any():
             return scores.sum() * 0, int((~valid).sum())
@@ -338,6 +373,12 @@ class Catalog:
         self.config = config
         self.cached_content = None
         self.cached_rows = None
+        self.weekly_stats = None
+
+    def prepare_weekly_stats(self, columns):
+        from .two_tower_weekly_stats import WeeklyStats
+
+        self.weekly_stats = WeeklyStats(self, columns)
 
     def rows(self, ids):
         ids = np.asarray(ids)
@@ -364,7 +405,7 @@ class Catalog:
         self.cached_rows = np.full(len(self.ids), -1, dtype=np.int32)
         self.cached_rows[rows] = np.arange(len(rows), dtype=np.int32)
 
-    def features(self, ids, device="cpu"):
+    def features(self, ids, device="cpu", *, weeks=25):
         rows = self.rows(np.asarray(ids))
         cols = self.columns
         source = cols["content"]
@@ -381,17 +422,21 @@ class Catalog:
             duration_bucket=self.duration_index[rows],
             rank_bucket=self.rank_index[rows],
         )
-        return {
-            name: torch.as_tensor(value, device=device)
-            for name, value in values.items()
-        }
+        result = {name: torch.as_tensor(value, device=device) for name, value in values.items()}
+        if self.weekly_stats is not None:
+            stats = self.weekly_stats.features(torch.as_tensor(rows),
+                                               torch.as_tensor(values["author_index"]), weeks)
+            result.update({name: value.to(device=device, dtype=torch.float32)
+                           for name, value in stats.items()})
+        return result
 
-    def tensor_features(self, ids, valid, device):
+    def tensor_features(self, ids, valid, device, *, weeks=25):
         from .two_tower_tensors import TensorCatalog
 
         if not hasattr(self, '_tensor_catalog'):
             self._tensor_catalog = TensorCatalog.from_catalog(self)
-        return self._tensor_catalog.tensor_features(ids, valid, device)
+            self._tensor_catalog.weekly_stats = self.weekly_stats
+        return self._tensor_catalog.tensor_features(ids, valid, device, weeks=weeks)
 
 
 class TwoTower(nn.Module):

@@ -2,6 +2,7 @@
 
 import json
 from collections import defaultdict, deque
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -9,11 +10,29 @@ import torch
 
 from .two_tower import Catalog, user_hash
 from .two_tower_batching import remaining_user_batches
+from .two_tower_weekly_stats import weekly_candidates
+
+
+class RestrictedNegativePool:
+    def __init__(self, catalog, positive_rows, device="cpu"):
+        # Positive support includes all training places, independently of target frequency.
+        supported = np.zeros(len(catalog.ids), dtype=bool)
+        supported[positive_rows] = True
+        supported &= catalog.id_index != 0
+        self.supported = torch.as_tensor(supported, device=device)
+        self.rows = torch.as_tensor(np.flatnonzero(supported), device=device)
+
+    def sample(self, target_rows, count):
+        # Draw with replacement using the torch RNG already saved in checkpoints.
+        draws = torch.randint(len(self.rows), (count,), device=self.rows.device)
+        rows = torch.cat((target_rows, self.rows[draws]))
+        return rows, self.supported[rows].float() * (count / len(self.rows))
 
 
 class EventStore:
-    def __init__(self, columns, user_ids, offsets):
+    def __init__(self, columns, user_ids, offsets, *, catalog=None):
         self.columns = columns
+        self.catalog = catalog
         self.user_ids = np.asarray(user_ids)
         self.offsets = np.asarray(offsets)
         self.user_rows = np.repeat(np.arange(len(user_ids)), np.diff(offsets))
@@ -31,6 +50,21 @@ class EventStore:
         self.frequency_ids, self.frequency_counts = np.unique(
             columns["item"][self.samples], return_counts=True
         )
+
+    def target_probabilities(self, catalog):
+        probability = np.zeros(len(catalog.ids), dtype=np.float32)
+        probability[catalog.rows(self.frequency_ids)] = self.frequency_counts / self.frequency_counts.sum()
+        return probability
+
+    @cached_property
+    def mns_pool(self):
+        positive = self.columns["main"] | self.columns["secondary"]
+        rows = self.catalog.rows(np.unique(self.columns["item"][positive]))
+        return RestrictedNegativePool(self.catalog, rows)
+
+    @cached_property
+    def mns_batch_q(self):
+        return self.target_probabilities(self.catalog)
 
     def history_batch(self, positions, users, reference_weeks, max_history, device):
         positions = np.asarray(positions)
@@ -79,19 +113,30 @@ class EventStore:
     def train_batch(self, sample_indices, config, device):
         positions = self.samples[sample_indices]
         users = self.user_rows[positions]
+        weeks = self.columns["week"][positions]
         pack = self.packed_history if config.packed_window else self.history_batch
         batch = pack(
             positions,
             users,
-            self.columns["week"][positions],
+            weeks,
             config if config.packed_window else config.max_history,
             device,
         )
+        if config.use_weekly_stats:
+            batch['target_weeks'] = weeks
+            if not config.packed_window:
+                batch['history_reference_weeks'] = weeks[:, None]
         targets = self.columns["item"][positions]
-        probability = (
-            self.frequency_counts[np.searchsorted(self.frequency_ids, targets)]
-            / self.frequency_counts.sum()
-        )
+        if config.mns_negatives:
+            rows, batch['uniform_expected_count'] = self.mns_pool.sample(
+                torch.from_numpy(self.catalog.rows(targets)), config.mns_negatives)
+            targets = self.catalog.ids[rows.numpy()]
+            probability = self.mns_batch_q[rows.numpy()]
+        else:
+            probability = (
+                self.frequency_counts[np.searchsorted(self.frequency_ids, targets)]
+                / self.frequency_counts.sum()
+            )
         return (
             batch,
             targets,
@@ -207,6 +252,8 @@ class EventStore:
         batch = {name: torch.as_tensor(value, device=device) for name, value in values.items()}
         batch.update(group_offsets=np.asarray(offsets, dtype=np.int64), source_rows=source,
                      attention_blocks=blocks)
+        if config.use_weekly_stats:
+            batch['history_reference_weeks'] = np.repeat(keys[:, 1], np.diff(offsets))
         return batch
 
     def query_batch(self, user_ids, config, device):
@@ -226,9 +273,18 @@ class EventStore:
 def encode_batch(model, catalog, batch, device, *, cold=False):
     features = batch.get('item_features')
     if features is None:
-        features = catalog.tensor_features(batch['items'], batch['valid'], device)
+        features = catalog.tensor_features(batch['items'], batch['valid'], device,
+                                           weeks=batch.get('history_reference_weeks', 25))
     encoded = model.item(features, cold=cold)
     return model.user(encoded, batch, batch["valid"])
+
+
+def training_candidates(catalog, batch, item_ids, device):
+    if 'target_features' in batch:
+        return batch['target_features'], batch.get('candidate_groups')
+    if 'target_weeks' in batch:
+        return weekly_candidates(catalog.features, item_ids, batch['target_weeks'], device)
+    return catalog.features(item_ids, device), None
 
 
 def subset_evaluation(data, users):
@@ -328,7 +384,6 @@ def load_foundation(
             for name, value, dtype in zip(short, row[1:], dtypes):
                 pieces[name].append(np.asarray(value, dtype=dtype))
     columns = {name: np.concatenate(values) for name, values in pieces.items()}
-    store = EventStore(columns, np.array(ids), np.array(offsets))
     print("读取全目录metadata和训练计数", flush=True)
     cols = connection.execute(
         "SELECT i.item_id,i.author_id,i.duration,i.train_count,m.train_interactions_rank AS rank FROM read_parquet(?) i JOIN read_parquet(?) m USING(item_id) ORDER BY i.item_id",
@@ -342,6 +397,9 @@ def load_foundation(
         )
     cols["content"] = content
     catalog = Catalog(cols, config)
+    store = EventStore(columns, np.array(ids), np.array(offsets), catalog=catalog)
+    if config.use_weekly_stats:
+        catalog.prepare_weekly_stats(columns)
     print("缓存所选训练用户涉及的原始内容行，保持dtype和数值", flush=True)
     catalog.cache_training_content(
         np.r_[store.columns["item"], catalog.ids[:1]], output / "training-content-cache"
@@ -432,7 +490,10 @@ def synthetic(config, user_count=64, item_count=1200):
         {name: np.asarray(value) for name, value in records.items()},
         np.arange(user_count),
         np.array(offsets),
+        catalog=catalog,
     )
+    if config.use_weekly_stats:
+        catalog.prepare_weekly_stats(store.columns)
     target = np.array(targets, dtype=np.uint32)
     n = len(target)
     target_columns = dict(

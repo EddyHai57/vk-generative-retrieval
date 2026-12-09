@@ -72,8 +72,11 @@ def export_cold_embeddings(model, catalog, device, output, structure, batch_size
             if stop_requested is not None and stop_requested():
                 return None
             digest.update(block)
+    candidate_path = "ID zero, rank unknown, retain raw content projection, author and duration"
+    if model.config.use_weekly_stats:
+        candidate_path += ", weekly author stats retained, weekly item stats zero"
     record = dict(structure=structure, items=len(catalog.ids), dim=model.config.dim, dtype="float16",
-                  candidate_path="ID zero, rank unknown, retain raw content projection, author and duration",
+                  candidate_path=candidate_path,
                   normalized_before_float16=True, max_float16_norm_error=max_norm_error,
                   vectors_sha256=digest.hexdigest(), seconds=time.perf_counter() - started)
     (output / "manifest.json").write_text(json.dumps(record, indent=2))

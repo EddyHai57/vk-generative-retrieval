@@ -1,12 +1,15 @@
 """Tensor gathers over the frozen, compact two-tower columns."""
 
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from .two_tower_data import RestrictedNegativePool
 from .two_tower_measure import region
+from .two_tower_weekly_stats import WeeklyStats, weekly_candidates
 
 
 PAIR_STRIDE = 1 << 32
@@ -54,7 +57,7 @@ class PositiveBatch:
             allowed = ~matched
         else:
             allowed = torch.ones_like(queries, dtype=torch.bool)
-        allowed &= ids[:, None] != ids[None, :]
+        allowed &= ids[:len(self.users), None] != ids[None, :]
         allowed.fill_diagonal_(True)
         if self.index.pinned and allowed.device.type == 'cpu' and item_ids.device.type == 'cuda':
             allowed = allowed.pin_memory()
@@ -99,6 +102,7 @@ class TensorCatalog:
         self.storage_device = str(storage_device)
         self.pinned = pinned
         self.timer = None
+        self.weekly_stats = None
         self.tables = {
             name: _tensor(value, storage_device, pinned=pinned)
             for name, value in {
@@ -127,31 +131,34 @@ class TensorCatalog:
             raise ValueError('unknown catalog item')
         return rows
 
-    def features_by_rows(self, rows, device='cpu'):
+    def features_by_rows(self, rows, device='cpu', *, weeks=25):
         rows = torch.as_tensor(rows, device=self.item_ids.device).long()
         result = {}
         with region(self.timer, 'feature_lookup'):
             for name, values in self.tables.items():
                 selected = torch.index_select(values, 0, rows.reshape(-1))
                 selected = selected.reshape(*rows.shape, *values.shape[1:])
-                if self.pinned and selected.device.type == 'cpu' and torch.device(device).type == 'cuda':
-                    selected = selected.pin_memory()
                 result[name] = selected
+            if self.weekly_stats is not None:
+                result.update(self.weekly_stats.features(rows, result['author_index'], weeks))
+            if self.pinned and rows.device.type == 'cpu' and torch.device(device).type == 'cuda':
+                result = {name: value.pin_memory() for name, value in result.items()}
         with region(self.timer, 'h2d'):
             result = {name: value.to(device=device,
-                                      dtype=torch.float32 if name == 'content' else torch.int64,
+                                      dtype=torch.float32 if name == 'content' or name.endswith('_stats')
+                                      else torch.int64,
                                       non_blocking=self.pinned)
                       for name, value in result.items()}
         return result
 
-    def features(self, ids, device='cpu'):
-        return self.features_by_rows(self.rows(ids), device)
+    def features(self, ids, device='cpu', *, weeks=25):
+        return self.features_by_rows(self.rows(ids), device, weeks=weeks)
 
-    def tensor_features(self, ids, valid, device):
+    def tensor_features(self, ids, valid, device, *, weeks=25):
         ids = ids.to(self.item_ids.device)
         valid = valid.to(ids.device)
         safe = torch.where(valid, ids, self.item_ids[0])
-        return self.features(safe, device)
+        return self.features(safe, device, weeks=weeks)
 
 
 class TensorEventStore:
@@ -167,6 +174,8 @@ class TensorEventStore:
         names = ['item', 'week', 'place', 'main', 'secondary', 'feedback', 'ratio',
                  'catalog_row', 'user_row']
         self.columns = {name: arrays['event_' + name] for name in names}
+        if catalog.config.use_weekly_stats:
+            catalog.weekly_stats = WeeklyStats(catalog, self.columns, storage_device)
         self.tables = {name: _tensor(value, storage_device, pinned=pinned)
                        for name, value in self.columns.items()}
         self.target_positions = _tensor(self.samples, storage_device, pinned=pinned)
@@ -190,14 +199,16 @@ class TensorEventStore:
         arrays['user_offsets'] = np.asarray(store.offsets, dtype=np.int32)
         arrays['target_event_position'] = np.asarray(store.samples, dtype=np.int32)
         arrays['target_weight'] = np.asarray(store.weights, dtype=np.float16)
-        probability = np.zeros(len(catalog.ids), dtype=np.float32)
-        probability[catalog.rows(store.frequency_ids)] = (
-            store.frequency_counts / store.frequency_counts.sum()
-        ).astype(np.float32)
-        arrays['catalog_target_probability'] = probability
+        arrays['catalog_target_probability'] = store.target_probabilities(catalog)
         sets = [store.positives[int(user)] for user in store.user_ids]
         arrays['positive_keys'] = PositiveIndex.from_sets(sets).keys.numpy()
         return cls(arrays, catalog, storage_device, pinned)
+
+    @cached_property
+    def mns_pool(self):
+        positive = self.columns['main'] | self.columns['secondary']
+        return RestrictedNegativePool(self.catalog, self.columns['catalog_row'][positive],
+                                      self.storage_device)
 
     def history_batch(self, positions, users, weeks, max_history, device, *, context_only=False):
         with region(self.timer, 'history'):
@@ -235,7 +246,8 @@ class TensorEventStore:
             batch = {name: value.to(device, non_blocking=self.pinned)
                      for name, value in batch.items()}
         if not context_only:
-            batch['item_features'] = self.catalog.features_by_rows(feature_rows, device)
+            batch['item_features'] = self.catalog.features_by_rows(feature_rows, device,
+                                                                   weeks=weeks[:, None])
         return batch
 
     def train_batch(self, selected, config, device):
@@ -245,11 +257,18 @@ class TensorEventStore:
             selected = torch.as_tensor(selected, device=self.storage_device).long()
             positions = self.target_positions[selected].long()
             users = self.tables['user_row'][positions].long()
-        batch = self.history_batch(positions, users, self.tables['week'][positions],
-                                   config.max_history, device)
+        weeks = self.tables['week'][positions]
+        batch = self.history_batch(positions, users, weeks, config.max_history, device)
         rows = self.tables['catalog_row'][positions].long()
-        batch['target_features'] = self.catalog.features_by_rows(rows, device)
         ids = self.tables['item'][positions]
+        if config.mns_negatives:
+            rows, batch['uniform_expected_count'] = self.mns_pool.sample(rows, config.mns_negatives)
+            ids = self.catalog.item_ids[rows]
+        if config.use_weekly_stats:
+            batch['target_features'], batch['candidate_groups'] = weekly_candidates(
+                self.catalog.features_by_rows, rows, weeks, device)
+        else:
+            batch['target_features'] = self.catalog.features_by_rows(rows, device)
         positives = self.positives.batch(users, ids)
         with region(self.timer, 'h2d'):
             return (batch, ids.to(device), positives, self.q[rows].to(device),
