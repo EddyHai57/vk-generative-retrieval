@@ -9,10 +9,36 @@ import time
 import numpy as np
 import torch
 
-from .two_tower import TwoTower
+from .two_tower import TwoTower, corrected_loss
 from .two_tower_checkpoint import CheckpointManager
+from .two_tower_data import encode_batch
+from .two_tower_measure import region
 from .two_tower_runtime import precision_mode
 from .two_tower_tensors import disk_shuffle
+
+
+def _dual_cold_step(model, catalog, store, config, device, optimizer, selected, *, timer=None):
+    batch, targets, positives, probability, weights = store.train_batch(selected, config, device)
+    with region(timer, 'forward'):
+        users = encode_batch(model, catalog, batch, device)
+        features = batch['target_features']
+        items = model.item(features)
+        cold_items = model.item(features, cold=True)
+    with region(timer, 'mask'):
+        item_ids = targets.to(dtype=torch.int64)
+        allowed = positives.allowed(item_ids)
+    with region(timer, 'loss'):
+        loss_args = (item_ids, allowed, probability, weights, config.temperature)
+        warm_loss, skipped = corrected_loss(users, items, *loss_args)
+        cold_loss, _ = corrected_loss(users, cold_items, *loss_args)
+        loss = warm_loss + config.cold_loss_weight * cold_loss
+    with region(timer, 'optimizer'):
+        optimizer.zero_grad(set_to_none=True)
+    with region(timer, 'backward'):
+        loss.backward()
+    with region(timer, 'optimizer'):
+        optimizer.step()
+    return float(loss.detach()), skipped, int(batch['valid'].sum())
 
 
 class TensorTrainingSession:
@@ -52,7 +78,8 @@ class TensorTrainingSession:
             saved = self.manager.restore(resume, self.model, self.optimizer,
                                           scheduler=self.scheduler, scaler=self.scaler,
                                           map_location='cpu', timings=self.restore_timings)
-            if saved['config'] != asdict(self.config) or saved['structure'] != structure:
+            saved_config = {'cold_loss_weight': 0.0, **saved['config']}
+            if saved_config != asdict(self.config) or saved['structure'] != structure:
                 raise ValueError('checkpoint model configuration differs')
             state = saved['training_state']
             if state['data_identity'] != data_identity:
@@ -91,8 +118,8 @@ class TensorTrainingSession:
                                        len(self.store.samples), self.order_rng)
 
     def step(self, *, profile=False):
-        from .two_tower_run import training_step
         from .two_tower_measure import StepTimer
+        from .two_tower_run import training_step
 
         started = time.perf_counter()
         self._ensure_order()
@@ -102,10 +129,10 @@ class TensorTrainingSession:
         timer = StepTimer(self.device) if profile else None
         self.store.timer = self.catalog.timer = timer
         try:
+            step = _dual_cold_step if self.config.cold_loss_weight > 0.0 else training_step
             with precision_mode(self.device, self.precision):
-                loss, skipped, _ = training_step(self.model, self.catalog, self.store,
-                                                 self.config, self.device,
-                                                 self.optimizer, selected, timer=timer)
+                loss, skipped, _ = step(self.model, self.catalog, self.store, self.config,
+                                        self.device, self.optimizer, selected, timer=timer)
         finally:
             self.store.timer = self.catalog.timer = None
         timings = timer.finish() if timer is not None else None

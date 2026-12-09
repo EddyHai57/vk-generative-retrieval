@@ -40,6 +40,7 @@ class TowerConfig:
     balance_user_batches: bool = False
     shuffle_balanced_batches: bool = False
     shuffle_all_targets: bool = False
+    cold_loss_weight: float = 0.0
 
 
 def user_hash(user_id, seed=2026111801):

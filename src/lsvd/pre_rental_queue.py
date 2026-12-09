@@ -31,7 +31,9 @@ def load_plan(path, device):
         generator = run.get('kind') == 'generator'
         if generator:
             validate_generator_entry(run)
-        elif set(run) != {'id', 'structure', 'seed', 'id_min_count', 'precision', 'epochs', 'patience'}:
+        elif set(run) - {'cold_loss_weight'} != {
+            'id', 'structure', 'seed', 'id_min_count', 'precision', 'epochs', 'patience',
+        }:
             raise ValueError('each run requires id, structure, seed, id_min_count, precision, epochs and patience')
         if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]*', run['id']) or run['id'] in run_ids:
             raise ValueError('run IDs must be unique and contain only ASCII letters, digits, dots, dashes and underscores')
@@ -43,6 +45,9 @@ def load_plan(path, device):
         numeric = [('seed', 0), ('epochs', 1), ('patience', 1)]
         if not generator:
             numeric.append(('id_min_count', 1))
+            weight = run.get('cold_loss_weight', 0.0)
+            if type(weight) not in (int, float) or not 0 <= weight <= sys.float_info.max:
+                raise ValueError(f'invalid cold_loss_weight in run {run["id"]}')
         for name, minimum in numeric:
             if type(run[name]) is not int or run[name] < minimum:
                 raise ValueError(f'invalid {name} in run {run["id"]}')
@@ -333,7 +338,8 @@ def train_run(args, run, run_root, attempt, progress, identity):
     from .two_tower_training import fit_tensor
 
     config = TowerConfig(batch_size=1024, seed=run['seed'], id_min_count=run['id_min_count'],
-                         epochs=run['epochs'], patience=run['patience'])
+                         epochs=run['epochs'], patience=run['patience'],
+                         cold_loss_weight=float(run.get('cold_loss_weight', 0.0)))
     checkpoint = latest_checkpoint(run_root)
     progress.detail = dict(progress.detail, current_run=run['id'], phase='loading',
                            epoch=None, step=None, remaining_training_seconds=None,
