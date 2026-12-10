@@ -214,10 +214,12 @@ def make_ranker(dataset, settings, *, ties=None):
 
 def config_from_plan(run, sid, vectors):
     config_type = LazyGeneratorConfig if run.get('architecture') == 'lazy_decoder' else GeneratorConfig
+    optional = ('batch_size', 'd_model', 'heads', 'head_dim', 'encoder_layers',
+                'decoder_layers', 'ff', 'learning_rate')
     return config_type(size=sid.size, vector_dim=vectors.full.shape[1],
                        history_mode=run['history_mode'], shared_head=run['shared_head'],
                        seed=run['seed'], epochs=run['epochs'], patience=run['patience'],
-                       batch_size=run.get('batch_size', GeneratorConfig.batch_size))
+                       **{name: run[name] for name in optional if name in run})
 
 
 def validation_examples(data, limit=256):

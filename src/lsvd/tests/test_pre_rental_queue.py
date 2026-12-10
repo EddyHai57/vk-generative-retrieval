@@ -5,6 +5,34 @@ import tempfile
 import unittest
 import subprocess
 
+import pytest
+
+
+def test_generator_plan_rejects_invalid_scaling(tmp_path):
+    from lsvd.pre_rental_queue import load_plan
+
+    run = dict(id='generator', kind='generator', seed=42, epochs=1, patience=3,
+               precision='fp32', history_mode='event', shared_head=True,
+               sid_bundle='sid', sid_sha256='a'*64, item_vectors='vectors',
+               item_vectors_sha256='b'*64)
+    plan = tmp_path / 'plan.json'
+    for field, overrides in (
+        ('d_model', dict(d_model=0)),
+        ('heads', dict(heads=True)),
+        ('head_dim', dict(head_dim=64.0)),
+        ('encoder_layers', dict(encoder_layers=0)),
+        ('encoder_layers', dict(architecture='lazy_decoder', encoder_layers=2)),
+        ('decoder_layers', dict(decoder_layers=0)),
+        ('ff', dict(ff=-1)),
+        ('learning_rate', dict(learning_rate=-1)),
+        ('learning_rate', dict(learning_rate=float('inf'))),
+        ('learning_rate', dict(learning_rate=float('nan'))),
+        ('learning_rate', dict(learning_rate=True)),
+    ):
+        plan.write_text(json.dumps({'runs': [dict(run, **overrides)]}))
+        with pytest.raises(ValueError, match=field):
+            load_plan(plan, 'cpu')
+
 
 class QueueTests(unittest.TestCase):
     def test_resume_keeps_budget_unless_explicitly_increased(self):

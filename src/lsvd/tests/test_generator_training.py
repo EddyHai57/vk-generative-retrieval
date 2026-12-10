@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -81,6 +82,8 @@ class GeneratorSessionTests(unittest.TestCase):
         self.assertEqual({row['k'] for row in reduced['all']}, {37})
 
     def test_mixed_manifest_retains_existing_tower_entry(self):
+        from lsvd.generator_model import GeneratorConfig
+        from lsvd.generator_training import config_from_plan
         from lsvd.pre_rental_queue import load_plan
         tower = dict(id='mean', structure='mlp_mean', epochs=1,
                      seed=42, id_min_count=20, patience=3, precision='fp32')
@@ -91,10 +94,16 @@ class GeneratorSessionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             plan = Path(folder) / 'plan.json'
             plan.write_text(json.dumps({'runs': [tower, generator]}))
-            self.assertEqual(load_plan(plan, 'cpu'), [tower, generator])
+            loaded = load_plan(plan, 'cpu')
+        self.assertEqual(loaded, [tower, generator])
+        cfg = config_from_plan(loaded[1], SimpleNamespace(size=3),
+                               SimpleNamespace(full=np.empty((2, 4))))
+        self.assertEqual(cfg, GeneratorConfig(size=3, vector_dim=4, epochs=1,
+                                              d_model=128, heads=6, head_dim=64,
+                                              encoder_layers=4, decoder_layers=4, ff=1024,
+                                              batch_size=1024, learning_rate=3e-4))
 
     def test_lazy_architecture_is_selected_from_queue_plan(self):
-        from types import SimpleNamespace
         from lsvd.generator_training import config_from_plan
         from lsvd.pre_rental_queue import load_plan
 
@@ -110,3 +119,37 @@ class GeneratorSessionTests(unittest.TestCase):
                                SimpleNamespace(full=np.empty((2, 4))))
         self.assertEqual(cfg.architecture, 'lazy_decoder')
         self.assertEqual((cfg.encoder_layers, cfg.decoder_layers), (0, 8))
+
+
+def test_scaled_generator_plan_builds_model_and_checkpoints_learning_rate(tmp_path):
+    from lsvd.generator_training import GENERATOR_RECIPE, GeneratorSession, config_from_plan
+    from lsvd.pre_rental_queue import load_plan
+    from lsvd.two_tower_checkpoint import load_generator_checkpoint
+
+    scaling = dict(d_model=256, heads=8, head_dim=64, encoder_layers=4,
+                   decoder_layers=4, ff=2048, batch_size=2048, learning_rate=5e-4)
+    run = dict(id='scaled', kind='generator', seed=42, epochs=1, patience=3,
+               precision='fp32', history_mode='event', shared_head=True,
+               sid_bundle='sid', sid_sha256='a'*64, item_vectors='vectors',
+               item_vectors_sha256='b'*64, recipe=GENERATOR_RECIPE, **scaling)
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps({'runs': [run]}))
+    loaded, = load_plan(plan, 'cpu')
+    cfg = config_from_plan(loaded, SimpleNamespace(size=3),
+                           SimpleNamespace(full=np.empty((2, 4))))
+    dataset = SimpleNamespace(main_positions=np.arange(2))
+    session = GeneratorSession(dataset, cfg, 'cpu', tmp_path / 'session',
+                               identity={}, recipe=loaded['recipe'])
+
+    encoder = session.model.transformer.encoder.layers
+    decoder = session.model.transformer.decoder.layers
+    assert len(encoder) == len(decoder) == 4
+    for layer in (encoder[0], decoder[0]):
+        assert (layer.self_attn.heads, layer.self_attn.head_dim) == (8, 64)
+        assert layer.self_attn.in_proj_weight.shape == (1536, 256)
+        assert layer.linear1.weight.shape == (2048, 256)
+    assert session.optimizer.defaults['lr'] == 5e-4
+    assert session.optimizer.param_groups[0]['lr'] == 5e-4 / 2000
+    saved = load_generator_checkpoint(session.save(), mmap=True)
+    assert {name: saved['config'][name] for name in scaling} == scaling
+    assert saved['training_state']['recipe'] == GENERATOR_RECIPE

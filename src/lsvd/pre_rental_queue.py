@@ -65,7 +65,9 @@ def validate_generator_entry(run):
     required = {'id', 'kind', 'seed', 'epochs', 'patience', 'precision', 'history_mode',
                 'shared_head', 'sid_bundle', 'sid_sha256', 'item_vectors', 'item_vectors_sha256'}
     external = {'external_checkpoint', 'external_checkpoint_sha256'}
-    optional = {'architecture', 'batch_size', 'decode', 'early_beam_widths', 'recipe', 'input_norm'} | external
+    positive_ints = ('d_model', 'heads', 'head_dim', 'decoder_layers', 'ff')
+    optional = ({'architecture', 'batch_size', 'decode', 'early_beam_widths', 'recipe',
+                 'input_norm', 'encoder_layers', 'learning_rate'} | set(positive_ints) | external)
     if required - set(run) or set(run) - required - optional:
         raise ValueError('generator run has missing or unknown fields')
     if 'recipe' in run:
@@ -78,10 +80,11 @@ def validate_generator_entry(run):
             raise ValueError('invalid generator training recipe')
     if run['history_mode'] not in ('event', 'tiger', 'event_no_feedback') or type(run['shared_head']) is not bool:
         raise ValueError('invalid generator history mode or shared head')
-    if run.get('architecture', 'encoder_decoder') not in ('encoder_decoder', 'lazy_decoder'):
+    architecture = run.get('architecture', 'encoder_decoder')
+    if architecture not in ('encoder_decoder', 'lazy_decoder'):
         raise ValueError('invalid generator architecture')
     input_norm = run.get('input_norm', False)
-    if type(input_norm) is not bool or (input_norm and run.get('architecture') == 'lazy_decoder'):
+    if type(input_norm) is not bool or (input_norm and architecture == 'lazy_decoder'):
         raise ValueError('input_norm must be boolean and requires the encoder-decoder architecture')
     if run['shared_head'] and external & set(run) or not run['shared_head'] and external - set(run):
         raise ValueError('shared head off requires an external checkpoint and SHA256')
@@ -95,6 +98,18 @@ def validate_generator_entry(run):
     batch = run.get('batch_size', 1024)
     if type(batch) is not int or batch < 2:
         raise ValueError('generator batch size must be at least two')
+    for name in positive_ints:
+        if name in run and (type(run[name]) is not int or run[name] < 1):
+            raise ValueError(f'invalid generator {name}')
+    if 'encoder_layers' in run:
+        layers = run['encoder_layers']
+        if (type(layers) is not int
+                or (layers != 0 if architecture == 'lazy_decoder' else layers < 1)):
+            raise ValueError('invalid generator encoder_layers for architecture')
+    if 'learning_rate' in run:
+        rate = run['learning_rate']
+        if type(rate) not in (int, float) or not 0 < rate < math.inf:
+            raise ValueError('invalid generator learning_rate')
     settings = DecodeConfig(**run.get('decode', {}))
     if settings.ranking == 'beam_product':
         raise ValueError('the generator queue produces five routes; use beam_product on full_sid only')
