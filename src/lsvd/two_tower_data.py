@@ -8,9 +8,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .two_tower import Catalog, user_hash
+from .two_tower import Catalog, HISTORY_CATEGORY_NAMES, history_category_index, user_hash
 from .two_tower_batching import remaining_user_batches
 from .two_tower_weekly_stats import weekly_candidates
+from .two_tower_long_summary import WeeklyHistorySummary
 
 
 class RestrictedNegativePool:
@@ -33,6 +34,12 @@ class EventStore:
     def __init__(self, columns, user_ids, offsets, *, catalog=None):
         self.columns = columns
         self.catalog = catalog
+        self.category_indices = {}
+        if catalog is not None and catalog.config.history_platform_agent:
+            catalog.history_categories = {name: np.unique(columns[name]).tolist()
+                                          for name in HISTORY_CATEGORY_NAMES}
+            self.category_indices = {name: history_category_index(categories)
+                                     for name, categories in catalog.history_categories.items()}
         self.user_ids = np.asarray(user_ids)
         self.offsets = np.asarray(offsets)
         self.user_rows = np.repeat(np.arange(len(user_ids)), np.diff(offsets))
@@ -65,6 +72,14 @@ class EventStore:
     @cached_property
     def mns_batch_q(self):
         return self.target_probabilities(self.catalog)
+
+    def history_categories(self, rows, valid):
+        return {name: np.where(valid, index[self.columns[name][rows]], 0)
+                for name, index in self.category_indices.items()}
+
+    @cached_property
+    def weekly_history(self):
+        return WeeklyHistorySummary(self.columns, self.offsets, self.catalog)
 
     def history_batch(self, positions, users, reference_weeks, max_history, device):
         positions = np.asarray(positions)
@@ -105,23 +120,28 @@ class EventStore:
             place=place,
             gap=gap,
         )
+        values.update(self.history_categories(rows, valid))
         return {
             name: torch.as_tensor(value, device=device)
             for name, value in values.items()
         }
 
+    def model_history(self, positions, users, weeks, config, device):
+        if config.packed_window:
+            batch = self.packed_history(positions, users, weeks, config, device)
+        else:
+            batch = self.history_batch(positions, users, weeks, config.max_history, device)
+        if config.long_summary_blocks:
+            counts = np.minimum(positions - self.offsets[users], config.max_history)
+            cutoffs = positions - counts
+            batch.update(self.weekly_history.batch(users, cutoffs, weeks, config.long_summary_blocks, device))
+        return batch
+
     def train_batch(self, sample_indices, config, device):
         positions = self.samples[sample_indices]
         users = self.user_rows[positions]
         weeks = self.columns["week"][positions]
-        pack = self.packed_history if config.packed_window else self.history_batch
-        batch = pack(
-            positions,
-            users,
-            weeks,
-            config if config.packed_window else config.max_history,
-            device,
-        )
+        batch = self.model_history(positions, users, weeks, config, device)
         if config.use_weekly_stats:
             batch['target_weeks'] = weeks
             if not config.packed_window:
@@ -249,6 +269,7 @@ class EventStore:
                       place=self.columns["place"][source].astype(np.int64) + 1,
                       gap=np.concatenate(gaps), readouts=readouts,
                       target_group=groups.astype(np.int64))
+        values.update(self.history_categories(source, values['valid']))
         batch = {name: torch.as_tensor(value, device=device) for name, value in values.items()}
         batch.update(group_offsets=np.asarray(offsets, dtype=np.int64), source_rows=source,
                      attention_blocks=blocks)
@@ -264,10 +285,7 @@ class EventStore:
         )
         safe = np.minimum(users, len(self.user_ids) - 1)
         ends = np.where(found, self.offsets[safe + 1], self.offsets[safe])
-        pack = self.packed_history if config.packed_window else self.history_batch
-        return pack(
-            ends, safe, np.full(len(users), 25), config if config.packed_window else config.max_history, device
-        )
+        return self.model_history(ends, safe, np.full(len(users), 25), config, device)
 
 
 def encode_batch(model, catalog, batch, device, *, cold=False):
@@ -367,6 +385,10 @@ def load_foundation(
     ]
     short = ["item", "week", "place", "main", "secondary", "feedback", "ratio"]
     dtypes = [np.uint32, np.uint8, np.uint8, bool, bool, np.uint16, np.float32]
+    if config.history_platform_agent:
+        names.extend(name + 's' for name in HISTORY_CATEGORY_NAMES)
+        short.extend(HISTORY_CATEGORY_NAMES)
+        dtypes.extend([np.uint8] * len(HISTORY_CATEGORY_NAMES))
     pieces = {name: [] for name in short}
     ids = []
     offsets = [0]
@@ -486,8 +508,12 @@ def synthetic(config, user_count=64, item_count=1200):
         goal = np.arange(800 + group, item_count, 8)[:5]
         targets.extend(goal)
         to.append(len(targets))
+    columns = {name: np.asarray(value) for name, value in records.items()}
+    if config.history_platform_agent:
+        columns.update(platform=(columns['item'] % 3).astype(np.uint8),
+                       agent=(columns['item'] % 5).astype(np.uint8))
     store = EventStore(
-        {name: np.asarray(value) for name, value in records.items()},
+        columns,
         np.arange(user_count),
         np.array(offsets),
         catalog=catalog,

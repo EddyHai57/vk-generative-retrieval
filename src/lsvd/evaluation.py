@@ -349,13 +349,7 @@ class PairedResult:
         _write_csv(path / 'metrics.csv', self.metrics)
 
 
-def evaluate(data, predictions, *, model_name, ks=(50, 200, 1000),
-             replicates=1000, seed=2026111301, output_dir=None):
-    """Evaluate capped input, preserving zero-target queries in stored arrays."""
-    ks = tuple(ks)
-    if not ks or len(set(ks)) != len(ks) or any(
-            not isinstance(k, (int, np.integer)) or not 1 <= k <= 1000 for k in ks):
-        raise ValueError('ks must be unique integers between 1 and 1000')
+def _target_ranks(data, predictions, catalog):
     is_mapping = isinstance(predictions, Mapping)
     if not is_mapping:
         predictions = np.asarray(predictions)
@@ -363,12 +357,6 @@ def evaluate(data, predictions, *, model_name, ks=(50, 200, 1000),
             raise ValueError('prediction matrix must align with query users and have at most 1000 columns')
         if predictions.dtype.kind not in 'iu':
             raise ValueError('prediction matrix must contain integers')
-    evaluation_identity = data.evaluation_identity()
-    if evaluation_identity != data._statistics_identity:
-        data._counts = None
-        data._target_users = None
-        data._statistics_identity = evaluation_identity
-    catalog = CatalogMembership(data.items['item_id'])
     target_ranks = np.full(len(data.targets['item_id']), 1001, dtype=np.uint16)
     offsets = data.targets['offsets']
     for user_index, user_id in enumerate(data.user_ids):
@@ -385,6 +373,58 @@ def evaluate(data, predictions, *, model_name, ks=(50, 200, 1000),
         valid = positions < len(targets)
         valid &= targets[np.minimum(positions, len(targets) - 1)] == ranked
         target_ranks[start + positions[valid]] = np.arange(1, len(ranked) + 1)[valid]
+    return target_ranks
+
+
+def main_query_hits(data, predictions, target_group):
+    """Return main-slice per-user targets and @200 hits, overall and for a target group."""
+    target_ranks = _target_ranks(data, predictions, CatalogMembership(data.items['item_id']))
+    target_users = data.target_users()
+    main = _mask(data, _slice_specs()[0])
+    return tuple(
+        (np.bincount(target_users[mask], minlength=len(data.user_ids)),
+         np.bincount(target_users[mask & (target_ranks <= 200)], minlength=len(data.user_ids)))
+        for mask in (main, main & target_group)
+    )
+
+
+def evaluate_query_groups(counts, hits, group_indices, labels, *,
+                          replicates=1000, seed=2026111301):
+    """Score the main @200 slice on disjoint query groups."""
+    spec = _slice_specs()[0]
+    k = 200
+    groups = []
+    for index, label in enumerate(labels):
+        keep = group_indices == index
+        group_counts = counts[None, keep]
+        group_hits = hits[None, None, keep]
+        scores = _scores(group_counts, group_hits, (k,))
+        draws, micro_draws = _bootstrap(group_counts, group_hits, scores, replicates, seed)
+        active = group_counts[0] > 0
+        n_targets, total_hits = int(group_counts.sum()), int(group_hits.sum())
+        groups.append(dict(spec, group=label, k=k, n_users=int(active.sum()),
+                           n_queries=int(keep.sum()), n_targets=n_targets, hits=total_hits,
+                           macro_capped=float(scores[0, 0, active].mean()) if n_targets else None,
+                           micro_recall=total_hits / n_targets if n_targets else None,
+                           macro_ci95=_interval(draws[0, 0]), micro_ci95=_interval(micro_draws[0, 0]),
+                           valid_draws=int(np.count_nonzero(np.isfinite(draws[0, 0])))))
+    return groups
+
+
+def evaluate(data, predictions, *, model_name, ks=(50, 200, 1000),
+             replicates=1000, seed=2026111301, output_dir=None):
+    """Evaluate capped input, preserving zero-target queries in stored arrays."""
+    ks = tuple(ks)
+    if not ks or len(set(ks)) != len(ks) or any(
+            not isinstance(k, (int, np.integer)) or not 1 <= k <= 1000 for k in ks):
+        raise ValueError('ks must be unique integers between 1 and 1000')
+    evaluation_identity = data.evaluation_identity()
+    if evaluation_identity != data._statistics_identity:
+        data._counts = None
+        data._target_users = None
+        data._statistics_identity = evaluation_identity
+    catalog = CatalogMembership(data.items['item_id'])
+    target_ranks = _target_ranks(data, predictions, catalog)
     specs = _slice_specs()
     n_users = len(data.user_ids)
     hits = np.zeros((len(specs), len(ks), n_users), dtype=np.uint32)

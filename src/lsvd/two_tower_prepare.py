@@ -8,7 +8,7 @@ import time
 
 import numpy as np
 
-from .two_tower import Catalog, TowerConfig, user_hash
+from .two_tower import Catalog, HISTORY_CATEGORY_NAMES, TowerConfig, user_hash
 from .two_tower_runtime import configure_threads, duckdb_connection, process_metrics
 from .two_tower_tensors import PAIR_STRIDE, TensorCatalog, TensorEventStore
 
@@ -49,6 +49,71 @@ def _copy_array(output, name, source, dtype=None):
     del result
 
 
+def _sequence_paths(foundation):
+    return {f'foundation/sequences/user_block={i}/users.parquet':
+            foundation / f'sequences/user_block={i}/users.parquet' for i in range(32)}
+
+
+def _array_record(path):
+    values = np.load(path, mmap_mode='r')
+    return dict(file=path.name, dtype=values.dtype.str, shape=list(values.shape),
+                rows=len(values), bytes=path.stat().st_size, sha256=sha256_file(path))
+
+
+def _write_history_categories(connection, paths, output, ids, offsets):
+    connection.register('history_users', {'user_id': ids})
+    columns = {name: _new_array(output, 'event_' + name, np.uint8, (int(offsets[-1]),))
+               for name in HISTORY_CATEGORY_NAMES}
+    seen = {name: np.zeros(256, dtype=bool) for name in columns}
+    cursor = connection.execute(
+        'SELECT s.user_id,s.platforms,s.agents FROM read_parquet(?) s '
+        'JOIN history_users USING(user_id) ORDER BY s.user_id',
+        [[str(path) for path in paths]],
+    )
+    for i, user in enumerate(ids):
+        row = cursor.fetchone()
+        start, end = offsets[i:i+2]
+        if row is None or row[0] != user or any(len(values) != end - start for values in row[1:]):
+            raise ValueError('history categories do not share the prepared user order and offsets')
+        for name, values in zip(columns, row[1:]):
+            block = np.asarray(values, dtype=np.uint8)
+            columns[name][start:end] = block
+            seen[name][block] = True
+    for values in columns.values():
+        values.flush()
+    return {name: np.flatnonzero(values).tolist() for name, values in seen.items()}
+
+
+def add_history_platform_agent(foundation, existing, output):
+    """Prepare only the two new columns and reuse the rest in a fresh dataset."""
+    foundation, existing, output = map(Path, (foundation, existing, output))
+    manifest = json.loads((existing / 'manifest.json').read_text())
+    paths = _sequence_paths(foundation)
+    for name, path in paths.items():
+        if sha256_file(path) != manifest['sources'][name]['sha256']:
+            raise ValueError('foundation sequences differ from the existing tensor dataset')
+    arrays = manifest['arrays']
+    ids, offsets = (np.load(existing / arrays[name]['file'], mmap_mode='r')
+                    for name in ('user_id', 'user_offsets'))
+    output.mkdir(parents=True, exist_ok=False)
+    connection = duckdb_connection(output / 'duckdb-tmp')
+    try:
+        manifest['history_categories'] = _write_history_categories(
+            connection, paths.values(), output, ids, offsets)
+    finally:
+        connection.close()
+    for name, row in arrays.items():
+        if name not in ('event_platform', 'event_agent'):
+            (output / row['file']).hardlink_to(existing / row['file'])
+    for name in HISTORY_CATEGORY_NAMES:
+        key = 'event_' + name
+        arrays[key] = _array_record(output / (key + '.npy'))
+    with (output / 'manifest.json').open('x') as handle:
+        json.dump(manifest, handle, indent=2)
+    print('prepared event_platform and event_agent', int(offsets[-1]), flush=True)
+    return manifest
+
+
 def build_tensor_dataset(foundation, vector_ids, vectors, output, *, users=0,
                          config=None):
     started = time.perf_counter()
@@ -56,10 +121,8 @@ def build_tensor_dataset(foundation, vector_ids, vectors, output, *, users=0,
     foundation, output = Path(foundation), Path(output)
     output.mkdir(parents=True, exist_ok=False)
     connection = duckdb_connection(output / 'duckdb-tmp')
-    paths = [foundation / f'sequences/user_block={i}/users.parquet'
-             for i in range(32)]
-    source_paths = {f'foundation/sequences/user_block={i}/users.parquet': path
-                    for i, path in enumerate(paths)}
+    source_paths = _sequence_paths(foundation)
+    paths = list(source_paths.values())
     lengths = connection.execute(
         'SELECT user_id,len(item_ids) AS n FROM read_parquet(?) ORDER BY user_id',
         [[str(path) for path in paths]],
@@ -106,6 +169,8 @@ def build_tensor_dataset(foundation, vector_ids, vectors, output, *, users=0,
         values.flush()
         del values
         print('prepared', 'event_' + short, total, flush=True)
+    if config.history_platform_agent:
+        categories = _write_history_categories(connection, paths, output, ids, offsets)
 
     item_path = foundation / 'items.parquet'
     source_paths['foundation/items.parquet'] = item_path
@@ -215,12 +280,7 @@ def build_tensor_dataset(foundation, vector_ids, vectors, output, *, users=0,
     source_paths['foundation/arrays/history_items.npy'] = history_path
     _copy_array(output, 'eval_history_items', np.load(history_path, mmap_mode='r'))
     connection.close()
-    arrays = {}
-    for path in sorted(output.glob('*.npy')):
-        values = np.load(path, mmap_mode='r')
-        arrays[path.stem] = dict(file=path.name, dtype=values.dtype.str,
-                                 shape=list(values.shape), rows=len(values),
-                                 bytes=path.stat().st_size, sha256=sha256_file(path))
+    arrays = {path.stem: _array_record(path) for path in sorted(output.glob('*.npy'))}
     sources = {name: dict(sha256=sha256_file(path), bytes=path.stat().st_size)
                for name, path in source_paths.items()}
     manifest = dict(format='lsvd-two-tower-tensors-v1', train_weeks=[0, 24],
@@ -236,6 +296,8 @@ def build_tensor_dataset(foundation, vector_ids, vectors, output, *, users=0,
                                       watch_ratio='float32 preserves reference bucket boundaries',
                                       feedback='int16 holds nine bits',
                                       epoch_shuffle='separate disk memmap, never device-resident'))
+    if config.history_platform_agent:
+        manifest['history_categories'] = categories
     with (output / 'manifest.json').open('x') as handle:
         json.dump(manifest, handle, indent=2)
     print('prepared dataset', json.dumps(manifest['counts']), flush=True)
@@ -247,11 +309,23 @@ def load_tensor_dataset(root, config, *, storage_device='cpu', pinned=False):
 
     root = Path(root)
     manifest = json.loads((root / 'manifest.json').read_text())
+    categories = manifest.get('history_categories', {})
+    history_columns = tuple('event_' + name for name in HISTORY_CATEGORY_NAMES)
+    if config.history_platform_agent:
+        for name in HISTORY_CATEGORY_NAMES:
+            row = manifest['arrays'].get('event_' + name)
+            if name not in categories or row is None or not (root / row['file']).is_file():
+                raise ValueError(f'history_platform_agent requires prepared event_{name} and category metadata. '
+                                 'Run python -m lsvd.two_tower_prepare --foundation FOUNDATION '
+                                 '--existing-tensors TENSORS --output NEW_TENSORS, then use NEW_TENSORS.')
     arrays = {name: np.load(root / row['file'], mmap_mode='c', allow_pickle=False)
-              for name, row in manifest['arrays'].items()}
+              for name, row in manifest['arrays'].items()
+              if config.history_platform_agent or name not in history_columns}
     columns = {name: arrays['catalog_' + name] for name in
                ('item_id', 'author_id', 'duration', 'train_count', 'rank', 'content')}
-    catalog = TensorCatalog.from_catalog(Catalog(columns, config), storage_device, pinned)
+    base_catalog = Catalog(columns, config)
+    base_catalog.history_categories = categories
+    catalog = TensorCatalog.from_catalog(base_catalog, storage_device, pinned)
     store = TensorEventStore(arrays, catalog, storage_device, pinned)
     namespace = lambda name: {key.removeprefix('eval_' + name + '_'): value
                               for key, value in arrays.items()
@@ -265,20 +339,31 @@ def load_tensor_dataset(root, config, *, storage_device='cpu', pinned=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--foundation', type=Path, required=True)
-    parser.add_argument('--vector-ids', type=Path, required=True)
-    parser.add_argument('--vectors', type=Path, required=True)
+    parser.add_argument('--vector-ids', type=Path)
+    parser.add_argument('--vectors', type=Path)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--existing-tensors', type=Path,
+                        help='only prepare history platform and agent, reusing tensors from this directory')
+    parser.add_argument('--history-platform-agent', action='store_true',
+                        help='include history platform and agent in a full prepare')
     parser.add_argument('--users', type=int, default=0)
     parser.add_argument('--threads', type=int)
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
+    if args.existing_tensors is None and (args.vector_ids is None or args.vectors is None):
+        parser.error('--vector-ids and --vectors are required for a full prepare')
     resources = configure_threads(args.threads)
     if args.dry_run:
         print(json.dumps(dict(action='dry_run', train_weeks=[0, 24],
                               validation_week=25, resources=resources)))
         return 0
+    if args.existing_tensors is not None:
+        add_history_platform_agent(args.foundation, args.existing_tensors, args.output)
+        return 0
     build_tensor_dataset(args.foundation, args.vector_ids, args.vectors, args.output,
-                          users=args.users)
+                         users=args.users,
+                         config=TowerConfig(batch_size=1024,
+                                            history_platform_agent=args.history_platform_agent))
     return 0
 
 

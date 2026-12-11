@@ -9,7 +9,7 @@ import time
 import numpy as np
 import torch
 
-from .two_tower import TwoTower, corrected_loss
+from .two_tower import TowerConfig, TwoTower, corrected_loss
 from .two_tower_checkpoint import CheckpointManager
 from .two_tower_data import encode_batch
 from .two_tower_measure import region
@@ -51,6 +51,8 @@ class TensorTrainingSession:
 
         if config.packed_window:
             raise ValueError('full-target shuffle requires the unpacked user tower')
+        if config.user_weight_alpha:
+            store.user_weight_multipliers(config.user_weight_alpha)
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=False)
         self.catalog, self.store = catalog, store
@@ -82,7 +84,14 @@ class TensorTrainingSession:
                                           scheduler=self.scheduler, scaler=self.scaler,
                                           map_location='cpu', timings=self.restore_timings)
             saved_config = {'cold_loss_weight': 0.0, 'use_weekly_stats': False,
-                            'mns_negatives': 0, 'corrected_logq': False, **saved['config']}
+                            'stats_dropout': 0.0, 'stats_presence_flag': False,
+                            'weekly_stats_include_week0': False,
+                            'mns_negatives': 0, 'corrected_logq': False,
+                            'user_weight_alpha': 0.0, 'history_platform_agent': False,
+                            'long_summary_blocks': 0, 'long_short_gate': False,
+                            'eval_extra_diagnostics': False, 'ann_exact_users': TowerConfig.ann_exact_users,
+                            'item_combine': 'sum',
+                            **saved['config']}
             if saved_config != asdict(self.config) or saved['structure'] != structure:
                 raise ValueError('checkpoint model configuration differs')
             state = saved['training_state']
@@ -221,6 +230,10 @@ def fit_tensor(catalog, store, data, config, structure, device, output, max_samp
         session.register_epoch(score, metrics)
 
     started = time.perf_counter()
+
+    def training_budget_exhausted():
+        return time.perf_counter() - started >= max_train_seconds
+
     def pause(checkpoint=None):
         path = checkpoint if checkpoint is not None else session.save()
         return dict(status='paused', steps=session.global_step,
@@ -235,7 +248,7 @@ def fit_tensor(catalog, store, data, config, structure, device, output, max_samp
             return pause(session.manager.latest)
     while (len(session.training_state['epochs']) < config.epochs
            and session.training_state['bad'] < config.patience):
-        if time.perf_counter() - started >= max_train_seconds:
+        if training_budget_exhausted():
             break
         row = session.step()
         checkpoint = None
@@ -261,9 +274,13 @@ def fit_tensor(catalog, store, data, config, structure, device, output, max_samp
         (Path(output) / 'finite_steps.json').write_text(json.dumps(record, indent=2))
         return record
     session.model.load_state_dict(torch.load(best, map_location='cpu', weights_only=True)['model'])
+
+    def stop_audit():
+        return training_budget_exhausted() or (control is not None and control(session, 'ann_exact_audit'))
+
     return evaluate_model(session.model, catalog, store, data, structure, device,
                            Path(output), session.training_state['epochs'],
-                           best, replicates, exact_users)
+                           best, replicates, exact_users, stop_requested=stop_audit)
 
 
 def run_tensor_command(args, config):

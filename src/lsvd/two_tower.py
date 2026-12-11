@@ -13,6 +13,15 @@ from torch import nn
 from torch.nn import functional as F
 
 
+HISTORY_CATEGORY_NAMES = ("platform", "agent")
+
+
+def history_category_index(categories):
+    index = np.zeros(256, dtype=np.int64)
+    index[np.asarray(categories, dtype=np.uint8)] = np.arange(1, len(categories) + 1)
+    return index
+
+
 @dataclass
 class TowerConfig:
     dim: int = 64
@@ -44,12 +53,38 @@ class TowerConfig:
     use_weekly_stats: bool = False
     mns_negatives: int = 0
     corrected_logq: bool = False
+    stats_dropout: float = 0.0
+    stats_presence_flag: bool = False
+    weekly_stats_include_week0: bool = False
+    user_weight_alpha: float = 0.0
+    history_platform_agent: bool = False
+    eval_extra_diagnostics: bool = False
+    ann_exact_users: int = 1000
+    item_combine: str = "sum"
+    long_summary_blocks: int = 0
+    long_short_gate: bool = False
+
+    def __post_init__(self):
+        if type(self.long_summary_blocks) is not int or self.long_summary_blocks < 0:
+            raise ValueError("long_summary_blocks must be a nonnegative integer")
+        if self.packed_window and self.long_summary_blocks > 0:
+            raise ValueError("packed_window cannot be combined with long_summary_blocks > 0")
+        if self.long_short_gate and not self.long_summary_blocks:
+            raise ValueError("long_short_gate requires long_summary_blocks > 0")
 
     def to_dict(self):
         values = asdict(self)
-        for name in ("use_weekly_stats", "mns_negatives", "corrected_logq"):
+        for name in ("use_weekly_stats", "mns_negatives", "corrected_logq",
+                     "stats_dropout", "stats_presence_flag", "weekly_stats_include_week0",
+                     "user_weight_alpha", "history_platform_agent", "long_summary_blocks", "long_short_gate"):
             if not values[name]:
                 del values[name]
+        if not self.eval_extra_diagnostics:
+            del values["eval_extra_diagnostics"]
+            if self.ann_exact_users == TowerConfig.ann_exact_users:
+                del values["ann_exact_users"]
+        if self.item_combine == "sum":
+            del values["item_combine"]
         return values
 
 
@@ -103,7 +138,9 @@ class ItemTower(nn.Module):
         self.cross = nn.ModuleList(nn.Linear(d, d) for _ in range(config.cross_layers))
         if config.use_weekly_stats:
             self.author_stats = nn.Linear(4, d, bias=False)
-            self.item_stats = nn.Linear(4, d, bias=False)
+            self.item_stats = nn.Linear(4 + int(config.stats_presence_flag), d, bias=False)
+        self.combine = (nn.Linear((4 + 2 * config.use_weekly_stats + config.use_rank) * d, d)
+                        if config.item_combine == "concat" else None)
 
     def forward(self, features, *, cold=False):
         indices = features["id_index"]
@@ -117,18 +154,35 @@ class ItemTower(nn.Module):
                 torch.rand(indices.shape, device=indices.device)
                 < self.config.id_dropout
             )
-        x = (
-            self.content(features["content"])
-            + self.authors(features["author_index"])
-            + self.durations(features["duration_bucket"])
-        )
-        x = x + self.ids(indices) * (~drop).unsqueeze(-1)
+        content = self.content(features["content"])
+        authors = self.authors(features["author_index"])
+        durations = self.durations(features["duration_bucket"])
+        ids = self.ids(indices) * (~drop).unsqueeze(-1)
+        ranks = None
         if self.ranks is not None:
             rank = torch.where(drop, torch.zeros_like(indices), features["rank_bucket"])
-            x = x + self.ranks(rank)
+            ranks = self.ranks(rank)
+        stats = ()
         if self.config.use_weekly_stats:
-            x = x + self.author_stats(features["author_stats"])
-            x = x + self.item_stats(features["item_stats"].masked_fill(drop.unsqueeze(-1), 0))
+            author_stats = self.author_stats(features["author_stats"])
+            item_stats = features["item_stats"]
+            stats_drop = drop
+            if self.training and not cold and self.config.stats_dropout > 0:
+                stats_drop = drop | (torch.rand(item_stats.shape[:-1], device=item_stats.device)
+                                     < self.config.stats_dropout)
+            stats = author_stats, self.item_stats(item_stats.masked_fill(stats_drop.unsqueeze(-1), 0))
+        if self.combine is None:
+            x = content + authors + durations + ids
+            if ranks is not None:
+                x = x + ranks
+            for block in stats:
+                x = x + block
+        else:
+            blocks = (content, ids, authors, durations, *stats)
+            if ranks is not None:
+                blocks = (*blocks, ranks)
+            # Candidate features can be shared across weeks while stats vary by week.
+            x = self.combine(torch.cat(torch.broadcast_tensors(*blocks), dim=-1))
         origin = x
         for layer in self.cross:
             x = origin * layer(x) + x
@@ -136,7 +190,7 @@ class ItemTower(nn.Module):
 
 
 class UserTower(nn.Module):
-    def __init__(self, config, structure="mean"):
+    def __init__(self, config, structure="mean", *, history_categories=None):
         super().__init__()
         self.config = config
         self.structure = structure
@@ -162,15 +216,65 @@ class UserTower(nn.Module):
             self.gate = nn.Parameter(torch.tensor(0.0))
             self.residual_norm = nn.LayerNorm(d)
             nn.init.constant_(self.residual_norm.weight, 0.1)
+        if config.history_platform_agent:
+            self.platform = nn.Embedding(len(history_categories["platform"]) + 1, d, padding_idx=0)
+            self.agent = nn.Embedding(len(history_categories["agent"]) + 1, d, padding_idx=0)
+            initialize_embeddings(self.platform, config.embedding_init_std)
+            initialize_embeddings(self.agent, config.embedding_init_std)
+        if config.long_summary_blocks:
+            self.summary_content = nn.Linear(64, d)
+            self.summary_ratio_count = nn.Linear(2, d, bias=False)
+            if config.long_short_gate:
+                self.long_short_gate = nn.Linear(2 * d, 1)
 
-    def events(self, items, event, valid):
-        positions = torch.arange(items.shape[1], device=items.device)
+    def summary_tokens(self, event):
+        features = event["summary_features"]
+        valid = event["summary_gap"] != 0
+        tokens = (self.summary_content(features[..., :64]) + self.feedback(features[..., 64:73])
+                  + self.summary_ratio_count(features[..., 73:]) + self.gap(event["summary_gap"]))
+        return tokens * valid.unsqueeze(-1), valid
+
+    def pool_with_summary(self, mean, counts, tokens, valid, residual=0):
+        blocks = valid.sum(1, keepdim=True)
+        total = tokens.sum(1)
+        if self.config.long_short_gate:
+            short = mean + residual
+            long = total / blocks.clamp_min(1)
+            gate = torch.sigmoid(self.long_short_gate(torch.cat((short, long), dim=-1)))
+            return torch.where(blocks > 0, gate * short + (1 - gate) * long, short)
+        return (mean * counts + total) / (counts + blocks).clamp_min(1) + residual
+
+    def encode_with_summary(self, x, valid, tokens, summary_valid):
+        # Only short events issue queries. Each layer reads the same raw weekly tokens.
+        safe = valid.clone()
+        safe[:, 0] = True
+        padding = ~torch.cat((summary_valid, safe), dim=1)
+        causal = torch.ones(x.size(1), x.size(1), dtype=torch.bool, device=x.device).triu(1)
+        mask = F.pad(causal, (tokens.size(1), 0))
+        for layer in self.transformer.layers:
+            queries = layer.norm1(x)
+            memory = torch.cat((layer.norm1(tokens), queries), dim=1)
+            attended = layer.self_attn(queries, memory, memory, attn_mask=mask,
+                                       key_padding_mask=padding, need_weights=False)[0]
+            x = x + layer.dropout1(attended)
+            feedforward = layer.activation(layer.linear1(layer.norm2(x)))
+            x = x + layer.dropout2(layer.linear2(layer.dropout(feedforward)))
+        return x
+
+    def event_features(self, items, event):
         x = (
             items
             + self.feedback(event["feedback"])
             + self.ratio(event["ratio"])
             + self.place(event["place"])
         )
+        if self.config.history_platform_agent:
+            x = x + self.platform(event["platform"]) + self.agent(event["agent"])
+        return x
+
+    def events(self, items, event, valid):
+        positions = torch.arange(items.shape[1], device=items.device)
+        x = self.event_features(items, event)
         return (
             x + self.position(positions) + self.gap(event["gap"])
         ) * valid.unsqueeze(-1)
@@ -192,12 +296,23 @@ class UserTower(nn.Module):
         if "group_offsets" in event:
             return self.forward_packed(items, event, valid)
         x = self.events(items, event, valid)
-        mean = x.sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
+        counts = valid.sum(1, keepdim=True)
+        mean = x.sum(1) / counts.clamp_min(1)
+        has_summary = self.config.long_summary_blocks and event["summary_gap"].size(1)
+        if has_summary:
+            tokens, summary_valid = self.summary_tokens(event)
+        residual = 0
         if self.structure == "causal":
-            hidden = self.encode(items, event, valid)
+            if has_summary:
+                hidden = self.encode_with_summary(x, valid, tokens, summary_valid)
+            else:
+                hidden = self.encode(items, event, valid)
             normalized = self.residual_norm(hidden) * valid.unsqueeze(-1)
-            residual = normalized.sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
-            mean = mean + self.gate * residual
+            residual = self.gate * (normalized.sum(1) / counts.clamp_min(1))
+        if has_summary:
+            mean = self.pool_with_summary(mean, counts, tokens, summary_valid, residual)
+        else:
+            mean = mean + residual
         out = F.normalize(mean.float(), dim=-1)
         return out * valid.any(1, keepdim=True)
 
@@ -212,8 +327,7 @@ class UserTower(nn.Module):
         attention keys and the window mean. The last-state path has support
         200. The shared-state mean is diagnostic and has support up to 399.
         """
-        x = (items + self.feedback(event["feedback"]) + self.ratio(event["ratio"])
-             + self.place(event["place"]) + self.gap(event["gap"])) * valid[:, None]
+        x = (self.event_features(items, event) + self.gap(event["gap"])) * valid[:, None]
         ends = event["readouts"]
         group_starts = torch.as_tensor(event["group_offsets"][:-1], device=x.device)
         starts = torch.maximum(group_starts[event["target_group"]], ends - self.config.max_history)
@@ -221,6 +335,11 @@ class UserTower(nn.Module):
         prefix = F.pad(x.cumsum(0), (0, 0, 1, 0))
         position_prefix = F.pad(self.position.weight.cumsum(0), (0, 0, 1, 0))
         mean = (prefix[ends] - prefix[starts] + position_prefix[counts]) / counts.clamp_min(1)[:, None]
+        has_summary = self.config.long_summary_blocks and event["summary_gap"].size(1)
+        if has_summary:
+            tokens, summary_valid = self.summary_tokens(event)
+            if self.structure != "causal":
+                mean = self.pool_with_summary(mean, counts[:, None], tokens, summary_valid)
         if self.structure == "causal":
             if len(self.transformer.layers) != 1:
                 raise ValueError("packed 200-event support requires the single-layer smoke model")
@@ -231,6 +350,27 @@ class UserTower(nn.Module):
             heads = self.config.heads
             width = self.config.dim // heads
             relative_keys = self.position.weight.view(-1, heads, width).permute(1, 2, 0)
+            if has_summary:
+                # Overlapping packed targets can have different partial weeks. Their
+                # attention memories must therefore be selected per target.
+                d = self.config.dim
+                kv = F.linear(layer.norm1(tokens), layer.self_attn.in_proj_weight[d:],
+                              layer.self_attn.in_proj_bias[d:])
+                residual = torch.zeros_like(mean)
+                for i, (start, end) in enumerate(zip(starts.tolist(), ends.tolist())):
+                    if start == end:
+                        continue
+                    first = start if self.config.causal_readout == "window_mean" else end - 1
+                    positions = torch.arange(first, end, device=x.device)
+                    group_start = event["group_offsets"][int(event["target_group"][i])]
+                    key_start = max(group_start, first - self.config.max_history + 1)
+                    state = self.local_attention_state(
+                        layer, x, q, k, v, relative_keys, positions, key_start, end, valid,
+                        summary_kv=kv[i, summary_valid[i]])
+                    residual[i] = self.residual_norm(state).mean(0)
+                mean = self.pool_with_summary(mean, counts[:, None], tokens, summary_valid,
+                                              self.gate * residual)
+                return F.normalize(mean, dim=-1) * (counts > 0)[:, None]
             if self.config.causal_readout == "window_mean":
                 residual = self.shared_window_residual(layer, x, q, k, v, starts, ends,
                                                        relative_keys, event, valid)
@@ -246,7 +386,7 @@ class UserTower(nn.Module):
         return F.normalize(mean, dim=-1) * (counts > 0)[:, None]
 
     def local_attention_state(self, layer, x, q, k, v, relative_keys, positions,
-                              key_start, key_end, valid):
+                              key_start, key_end, valid, summary_kv=None):
         heads = self.config.heads
         width = self.config.dim // heads
         queries = q[positions].view(-1, heads, width).transpose(0, 1)
@@ -258,6 +398,11 @@ class UserTower(nn.Module):
         relative_scores = queries @ relative_keys / width**0.5
         bias = relative_scores.gather(2, distances.clamp(0, self.config.max_history - 1)[None].expand(heads, -1, -1))
         bias = bias.masked_fill(~visible[None], -torch.inf)
+        if summary_kv is not None:
+            sk, sv = summary_kv.chunk(2, dim=-1)
+            keys = torch.cat((sk.reshape(-1, heads, width).transpose(0, 1), keys), dim=1)
+            values = torch.cat((sv.reshape(-1, heads, width).transpose(0, 1), values), dim=1)
+            bias = F.pad(bias, (len(sk), 0))
         attended = F.scaled_dot_product_attention(
             queries[None], keys[None], values[None], attn_mask=bias[None],
             dropout_p=layer.self_attn.dropout if self.training else 0.0,
@@ -374,6 +519,7 @@ class Catalog:
         self.cached_content = None
         self.cached_rows = None
         self.weekly_stats = None
+        self.history_categories = {}
 
     def prepare_weekly_stats(self, columns):
         from .two_tower_weekly_stats import WeeklyStats
@@ -447,4 +593,4 @@ class TwoTower(nn.Module):
         # Keep the shared event initialization independent of item-tower upgrades.
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(config.seed + 1)
-            self.user = UserTower(config, user_structure)
+            self.user = UserTower(config, user_structure, history_categories=catalog.history_categories)

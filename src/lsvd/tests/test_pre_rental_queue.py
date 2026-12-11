@@ -8,6 +8,48 @@ import subprocess
 import pytest
 
 
+def test_two_tower_plan_validates_diagnostics_and_feature_options(tmp_path):
+    from lsvd.pre_rental_queue import load_plan
+
+    run = dict(id='tower', structure='mlp_mean', seed=42, id_min_count=1,
+               precision='fp32', epochs=1, patience=3, stats_presence_flag=True,
+               weekly_stats_include_week0=False, history_platform_agent=True,
+               eval_extra_diagnostics=True, stats_dropout=0.25, user_weight_alpha=2.0,
+               ann_exact_users=0)
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps({'runs': [run]}))
+    assert load_plan(plan, 'cpu') == [run]
+    for field, invalid in (
+        ('stats_presence_flag', 1), ('weekly_stats_include_week0', 'false'),
+        ('history_platform_agent', 0), ('eval_extra_diagnostics', None),
+        ('stats_dropout', 1.0), ('stats_dropout', -0.1), ('stats_dropout', 0),
+        ('user_weight_alpha', -0.1), ('user_weight_alpha', 2.1), ('user_weight_alpha', 1),
+        ('ann_exact_users', -1), ('ann_exact_users', True), ('ann_exact_users', 1.0),
+    ):
+        plan.write_text(json.dumps({'runs': [dict(run, **{field: invalid})]}))
+        with pytest.raises(ValueError, match=field):
+            load_plan(plan, 'cpu')
+
+
+def test_two_tower_plan_validates_item_combine_and_batch_size(tmp_path):
+    from lsvd.pre_rental_queue import load_plan
+
+    run = dict(id='tower', structure='dcn_causal', seed=42, id_min_count=1,
+               precision='fp32', epochs=1, patience=3)
+    plan = tmp_path / 'plan.json'
+    for options in ({}, {'item_combine': 'sum', 'batch_size': 2},
+                    {'item_combine': 'concat', 'batch_size': 2048}):
+        entry = dict(run, **options)
+        plan.write_text(json.dumps({'runs': [entry]}))
+        assert load_plan(plan, 'cpu') == [entry]
+    for field, invalid in (('item_combine', 'mean'), ('item_combine', None),
+                           ('batch_size', 1), ('batch_size', 2.0), ('batch_size', True),
+                           ('batch_size', '1024')):
+        plan.write_text(json.dumps({'runs': [dict(run, **{field: invalid})]}))
+        with pytest.raises(ValueError, match=field):
+            load_plan(plan, 'cpu')
+
+
 def test_generator_plan_rejects_invalid_scaling(tmp_path):
     from lsvd.pre_rental_queue import load_plan
 

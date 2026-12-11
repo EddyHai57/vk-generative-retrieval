@@ -71,3 +71,22 @@ python -m lsvd.regression \
 `EvaluationResult.save/load` 保存逐用户 counts 和 hits，加载时重建 scores。`paired_bootstrap(first, second)` 校验评估输入身份及双方 foundation 绑定，输出前者减后者。正式模型比较还需核对各自特征和训练配置。
 
 基线从完整排序源调用统一过滤函数，准备最多 1000 个未看候选，评估器再次幂等过滤。此候选供给口径记录在 manifest 中。内容均值仅从最近 200 条全部场景曝光里选主尺子正样本，构造查询向量，使用全目录 IVFFlat、nprobe=64 近似检索。空画像无回退推荐。
+
+## 双塔活跃度与 ANN 重合度
+
+在双塔 queue plan 的 run 中设置 `"eval_extra_diagnostics": true`，或给 `lsvd.two_tower_run` 加 `--eval-extra-diagnostics`。开关默认关闭。开启后，summary 增加 `activity_groups`、`cold_activity_groups` 和 `ann_exact_overlap`。用 `ann_exact_users` 或 `--ann-exact-users` 配置每条路径的抽样上限，默认 1,000，设为 0 时只报告活跃度。旧切片与 early stopping 沿用原评估路径。
+
+- 活跃度直接读取评估 store 中的完整训练事件序列。Tensor dataset 对应 `user_id`、`user_offsets` 与 `event_week/place/main/secondary` 数组。在抽样和封顶前统计 week 0–24、place 0/1 的自然目标行，命中主尺子或副尺子时每行计 1。训练期无历史的用户计入 0 档。若 tensor dataset 只保留部分训练用户，评估仍需覆盖所有有训练历史的 query 用户。`n_queries` 包括该档所有查询，`n_users` 仅包括有主目标的用户，宏平均与 95% CI 沿用封顶召回和用户 Poisson bootstrap。
+- ANN audit 在相同 query set 上按 `user_hash_seed` 均匀无放回抽样，主冷路径使用同一批用户。两边都排除全部训练已见物品，重合率为交集大小除以精确 top-200 列表长度，空精确列表的分母取 1。零向量在 IVF 返回空列表，在 exact 跳过并计数。均值和 P10/P50/P90 只汇总参与比较的用户。
+- 每条路径的 exact 打分按最多 256 个用户和 8,192 个物品分块，FP32 分数块最多 8 MiB。2,000 个用户的 top-200 行号及分数约 4.6 MiB，另有抽样用户的历史行号、物品编码临时内存和原有 IVF 开销。单 CPU 线程对 100 万个合成物品、256 个用户和 64 维向量打分及合并用时 4.112 秒。按全目录 19,627,601 个物品及 2,000 个用户线性估算，每条路径约 10.5 分钟。该估算不含物品重新编码和 IVF，真实运行耗时待实测。
+
+开启诊断后，queue 将 `per_query_hits.npz` 与 `run_summary.json` 一起发布。NPZ 包含 `user_ids`、主切片的 `main_targets` 和 `main_hits@200`，以及全站新视频（代理）的 `global_new_targets` 和 `global_new_hits@200`。两条路径共用目标数，冷路径命中数组使用 `cold_` 前缀。
+
+旧 run 可用本地入口重算。`--run` 可指向含 `best.pt` 的目录，或含 `results/best.pt` 的 queue run 根目录。`--dataset` 指向 checkpoint 对应的原 tensor dataset，省略时读 `RUN/tensors`。入口重建主冷路径的 IVF 推荐并将 `per_query_hits.npz` 写到指定 JSON 同目录。
+
+```sh
+PYTHONPATH=src python -m lsvd.two_tower_eval_diagnostics \
+  --run RUN --dataset TENSORS --output NEW_DIAGNOSTICS.json --ann-exact-users 1000
+```
+
+`PYTHONPATH=src python -m lsvd.paired_bootstrap --base BASE.npz --new NEW.npz` 按 `user_ids` 对齐，分别报告两条路径的主切片与全站新视频（代理）切片的 macro capped recall@200、new 减 base 的差值和用户有放回 bootstrap 95% CI。

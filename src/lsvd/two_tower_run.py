@@ -18,6 +18,9 @@ from .two_tower_data import (
     load_foundation, synthetic, encode_batch, subset_evaluation, training_candidates,
 )
 from .two_tower_retrieval import (
+    activity_group_indices,
+    evaluate_activity_path,
+    save_per_query_hits,
     retrieve,
     official_rank_predictions,
     diagnostic_evaluations,
@@ -62,6 +65,8 @@ def fit(
     exact_users,
     max_train_seconds=7200,
 ):
+    if config.user_weight_alpha:
+        raise ValueError('user_weight_alpha requires tensor training')
     from .evaluation import evaluate
 
     output.mkdir(parents=True, exist_ok=False)
@@ -288,9 +293,15 @@ def evaluate_model(
     best_path,
     replicates=1000,
     exact_users=8,
+    *,
+    stop_requested=None,
 ):
     samples_processed = sum(epoch["samples"] for epoch in epochs)
     training_seconds = sum(epoch["training_seconds"] for epoch in epochs)
+    extra = model.config.eval_extra_diagnostics
+    audit_users = model.config.ann_exact_users if extra else 0
+    if extra:
+        group_indices = activity_group_indices(store, data)
     predictions, search = retrieve(
         model,
         catalog,
@@ -299,6 +310,8 @@ def evaluate_model(
         device,
         output / "retrieval",
         exact_users=exact_users,
+        ann_exact_users=audit_users,
+        stop_requested=stop_requested,
     )
     result, groups = diagnostic_evaluations(
         catalog, data, predictions, structure, output / "evaluation", replicates
@@ -312,6 +325,8 @@ def evaluate_model(
         output / "cold-retrieval",
         cold=True,
         exact_users=exact_users,
+        ann_exact_users=audit_users,
+        stop_requested=stop_requested,
     )
     cold_result, cold_groups = diagnostic_evaluations(
         catalog, data, cold, structure + "_cold", output / "cold-evaluation", replicates
@@ -335,6 +350,22 @@ def evaluate_model(
         cold_retrieval=cold_search,
         peak_process_rss_bytes=peak_rss_bytes(),
     )
+    if extra:
+        summary["activity_groups"], main_hits = evaluate_activity_path(
+            catalog, data, predictions, group_indices, replicates
+        )
+        summary["cold_activity_groups"], cold_hits = evaluate_activity_path(
+            catalog, data, cold, group_indices, replicates
+        )
+        save_per_query_hits(output / "per_query_hits.npz", data.user_ids, main_hits, cold_hits)
+        if audit_users:
+            audits = dict(
+                main=search.pop("ann_exact_overlap"), cold=cold_search.pop("ann_exact_overlap")
+            )
+            summary["ann_exact_overlap"] = (
+                {"skipped": "budget"} if any(audit.get("skipped") == "budget" for audit in audits.values())
+                else audits
+            )
     (output / "model_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False)
     )
@@ -475,12 +506,17 @@ def main(argv=None):
         p.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
         p.add_argument("--replicates", type=int, default=1000)
         p.add_argument("--exact-users", type=int, default=8)
+        p.add_argument("--eval-extra-diagnostics", action="store_true")
+        p.add_argument("--ann-exact-users", type=int, default=TowerConfig.ann_exact_users)
         p.add_argument("--threads", type=int)
         p.add_argument("--dry-run", action="store_true")
         p.add_argument("--use-rank", action="store_true")
         p.add_argument("--use-weekly-stats", action="store_true")
         p.add_argument("--mns-negatives", type=int, default=0)
         p.add_argument("--corrected-logq", action="store_true")
+        p.add_argument("--history-platform-agent", action="store_true")
+        p.add_argument("--long-summary-blocks", type=int, default=0)
+        p.add_argument("--long-short-gate", action="store_true")
         p.add_argument("--id-dropout", type=float, default=0.3)
         p.add_argument("--temperature", type=float, default=0.10)
         p.add_argument("--patience", type=int, default=3)
@@ -508,9 +544,13 @@ def main(argv=None):
         p.add_argument('--resume', type=Path)
         p.add_argument('--checkpoint-every', type=int, default=1000)
         p.add_argument('--max-train-steps', type=int, default=0)
+        if name == 'tensors':
+            p.add_argument('--user-weight-alpha', type=float, default=0.0)
     args = parser.parse_args(argv)
     if args.users <= 0 or args.epochs <= 0 or args.batch_size < 2:
         parser.error("positive users/epochs and batch >=2 required")
+    if args.ann_exact_users < 0:
+        parser.error("--ann-exact-users must be nonnegative")
     if args.command == "trial":
         for key in ("foundation", "metadata", "vector_ids", "vectors"):
             if getattr(args, key) is None:
@@ -531,6 +571,12 @@ def main(argv=None):
         use_weekly_stats=args.use_weekly_stats,
         mns_negatives=args.mns_negatives,
         corrected_logq=args.corrected_logq,
+        user_weight_alpha=getattr(args, 'user_weight_alpha', 0.0),
+        history_platform_agent=args.history_platform_agent,
+        long_summary_blocks=args.long_summary_blocks,
+        long_short_gate=args.long_short_gate,
+        eval_extra_diagnostics=args.eval_extra_diagnostics,
+        ann_exact_users=args.ann_exact_users,
         id_dropout=args.id_dropout,
         temperature=args.temperature,
         patience=args.patience,

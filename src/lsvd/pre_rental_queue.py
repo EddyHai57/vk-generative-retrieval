@@ -31,7 +31,11 @@ def load_plan(path, device):
         generator = run.get('kind') == 'generator'
         if generator:
             validate_generator_entry(run)
-        elif set(run) - {'cold_loss_weight', 'use_weekly_stats', 'mns_negatives', 'corrected_logq'} != {
+        elif set(run) - {'cold_loss_weight', 'use_weekly_stats', 'mns_negatives', 'corrected_logq',
+                         'stats_dropout', 'stats_presence_flag', 'weekly_stats_include_week0',
+                         'user_weight_alpha', 'history_platform_agent',
+                         'long_summary_blocks', 'long_short_gate',
+                         'eval_extra_diagnostics', 'ann_exact_users', 'item_combine', 'batch_size'} != {
             'id', 'structure', 'seed', 'id_min_count', 'precision', 'epochs', 'patience',
         }:
             raise ValueError('each run requires id, structure, seed, id_min_count, precision, epochs and patience')
@@ -48,11 +52,29 @@ def load_plan(path, device):
             weight = run.get('cold_loss_weight', 0.0)
             if type(weight) not in (int, float) or not 0 <= weight <= sys.float_info.max:
                 raise ValueError(f'invalid cold_loss_weight in run {run["id"]}')
-            for name in ('use_weekly_stats', 'corrected_logq'):
+            for name in ('use_weekly_stats', 'corrected_logq', 'stats_presence_flag',
+                         'weekly_stats_include_week0', 'history_platform_agent',
+                         'eval_extra_diagnostics', 'long_short_gate'):
                 if type(run.get(name, False)) is not bool:
                     raise ValueError(f'invalid {name} in run {run["id"]}')
             if 'mns_negatives' in run:
                 numeric.append(('mns_negatives', 0))
+            if 'long_summary_blocks' in run:
+                numeric.append(('long_summary_blocks', 0))
+            if run.get('long_short_gate') and not run.get('long_summary_blocks'):
+                raise ValueError('long_short_gate requires long_summary_blocks > 0')
+            dropout = run.get('stats_dropout', 0.0)
+            if type(dropout) is not float or not 0 <= dropout < 1:
+                raise ValueError(f'invalid stats_dropout in run {run["id"]}')
+            alpha = run.get('user_weight_alpha', 0.0)
+            if type(alpha) is not float or not 0 <= alpha <= 2:
+                raise ValueError(f'invalid user_weight_alpha in run {run["id"]}')
+            if 'ann_exact_users' in run:
+                numeric.append(('ann_exact_users', 0))
+            if 'batch_size' in run:
+                numeric.append(('batch_size', 2))
+            if run.get('item_combine', 'sum') not in ('sum', 'concat'):
+                raise ValueError(f'invalid item_combine in run {run["id"]}')
         for name, minimum in numeric:
             if type(run[name]) is not int or run[name] < minimum:
                 raise ValueError(f'invalid {name} in run {run["id"]}')
@@ -224,6 +246,8 @@ def publish_result(run_root, attempt, result, cold, identity, stop_requested, *,
     os.link(best, bundle / 'best.pt')
     if not generator:
         shutil.copytree(attempt / 'best-cold-vectors', bundle / 'best-cold-vectors', copy_function=os.link)
+        if result['config'].get('eval_extra_diagnostics'):
+            os.link(attempt / 'per_query_hits.npz', bundle / 'per_query_hits.npz')
     for name in (('evaluation',) if generator else ('evaluation', 'cold-evaluation')):
         suffixes = ('.csv', '.json', '.npz') if generator else ('.csv', '.json')
         shutil.copytree(attempt / name, bundle / name,
@@ -357,12 +381,22 @@ def train_run(args, run, run_root, attempt, progress, identity):
     from .two_tower_run import STRUCTURES
     from .two_tower_training import fit_tensor
 
-    config = TowerConfig(batch_size=1024, seed=run['seed'], id_min_count=run['id_min_count'],
+    config = TowerConfig(batch_size=run.get('batch_size', 1024), seed=run['seed'], id_min_count=run['id_min_count'],
                          epochs=run['epochs'], patience=run['patience'],
                          cold_loss_weight=float(run.get('cold_loss_weight', 0.0)),
                          use_weekly_stats=run.get('use_weekly_stats', False),
+                         stats_dropout=float(run.get('stats_dropout', 0.0)),
+                         stats_presence_flag=run.get('stats_presence_flag', False),
+                         weekly_stats_include_week0=run.get('weekly_stats_include_week0', False),
                          mns_negatives=run.get('mns_negatives', 0),
-                         corrected_logq=run.get('corrected_logq', False))
+                         corrected_logq=run.get('corrected_logq', False),
+                         user_weight_alpha=float(run.get('user_weight_alpha', 0.0)),
+                         long_summary_blocks=run.get('long_summary_blocks', 0),
+                         long_short_gate=run.get('long_short_gate', False),
+                         history_platform_agent=run.get('history_platform_agent', False),
+                         eval_extra_diagnostics=run.get('eval_extra_diagnostics', False),
+                         ann_exact_users=run.get('ann_exact_users', TowerConfig.ann_exact_users),
+                         item_combine=run.get('item_combine', 'sum'))
     checkpoint = latest_checkpoint(run_root)
     progress.detail = dict(progress.detail, current_run=run['id'], phase='loading',
                            epoch=None, step=None, remaining_training_seconds=None,

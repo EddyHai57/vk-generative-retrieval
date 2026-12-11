@@ -7,9 +7,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .two_tower import HISTORY_CATEGORY_NAMES, history_category_index
 from .two_tower_data import RestrictedNegativePool
 from .two_tower_measure import region
 from .two_tower_weekly_stats import WeeklyStats, weekly_candidates
+from .two_tower_long_summary import WeeklyHistorySummary
 
 
 PAIR_STRIDE = 1 << 32
@@ -91,6 +93,7 @@ class TensorCatalog:
         self.ids = catalog.ids
         self.columns = catalog.columns
         self.config = catalog.config
+        self.history_categories = catalog.history_categories
         self.id_count = catalog.id_count
         self.author_count = catalog.author_count
         self.boundary = catalog.boundary
@@ -173,6 +176,13 @@ class TensorEventStore:
         self.timer = None
         names = ['item', 'week', 'place', 'main', 'secondary', 'feedback', 'ratio',
                  'catalog_row', 'user_row']
+        self.category_indices = {}
+        if catalog.config.history_platform_agent:
+            names.extend(HISTORY_CATEGORY_NAMES)
+            self.category_indices = {
+                name: _tensor(history_category_index(catalog.history_categories[name]), storage_device)
+                for name in HISTORY_CATEGORY_NAMES
+            }
         self.columns = {name: arrays['event_' + name] for name in names}
         if catalog.config.use_weekly_stats:
             catalog.weekly_stats = WeeklyStats(catalog, self.columns, storage_device)
@@ -181,6 +191,7 @@ class TensorEventStore:
         self.target_positions = _tensor(self.samples, storage_device, pinned=pinned)
         self.user_offsets = _tensor(self.offsets, storage_device, pinned=pinned)
         self.weights = _tensor(arrays['target_weight'], storage_device, pinned=pinned)
+        self._user_multipliers = {}
         self.q = _tensor(arrays['catalog_target_probability'], storage_device,
                          pinned=pinned)
         self.positives = PositiveIndex(arrays['positive_keys'], storage_device,
@@ -191,6 +202,8 @@ class TensorEventStore:
         arrays = {}
         dtypes = dict(item=np.int32, week=np.uint8, place=np.uint8, main=bool,
                       secondary=bool, feedback=np.int16, ratio=np.float32)
+        if catalog.config.history_platform_agent:
+            dtypes.update({name: np.uint8 for name in HISTORY_CATEGORY_NAMES})
         for name, dtype in dtypes.items():
             arrays['event_' + name] = np.asarray(store.columns[name], dtype=dtype)
         arrays['event_catalog_row'] = catalog.rows(store.columns['item']).astype(np.int32)
@@ -205,12 +218,35 @@ class TensorEventStore:
         return cls(arrays, catalog, storage_device, pinned)
 
     @cached_property
+    def user_target_counts(self):
+        # Target positions are sorted and already contain exactly the natural training rows.
+        return np.diff(np.searchsorted(self.samples, self.offsets))
+
+    def user_weight_multipliers(self, alpha):
+        if alpha not in self._user_multipliers:
+            active = self.user_target_counts > 0
+            counts = self.user_target_counts[active]
+            multipliers = np.zeros(len(active), dtype=np.float32)
+            if counts.size:
+                factors = counts.astype(np.float64) ** -alpha
+                # Each user's factor occurs once for each of their natural targets.
+                multipliers[active] = factors / np.average(factors, weights=counts)
+            self._user_multipliers[alpha] = _tensor(multipliers, self.storage_device,
+                                                    pinned=self.pinned)
+        return self._user_multipliers[alpha]
+
+    @cached_property
     def mns_pool(self):
         positive = self.columns['main'] | self.columns['secondary']
         return RestrictedNegativePool(self.catalog, self.columns['catalog_row'][positive],
                                       self.storage_device)
 
-    def history_batch(self, positions, users, weeks, max_history, device, *, context_only=False):
+    @cached_property
+    def weekly_history(self):
+        return WeeklyHistorySummary(self.columns, self.offsets, self.catalog)
+
+    def history_batch(self, positions, users, weeks, max_history, device, *, context_only=False,
+                      long_summary_blocks=0):
         with region(self.timer, 'history'):
             positions = torch.as_tensor(positions, device=self.storage_device).long()
             users = torch.as_tensor(users, device=self.storage_device).long()
@@ -240,6 +276,12 @@ class TensorEventStore:
                 bucket = bucket + (ratio >= 1).long() + (ratio > 1).long()
                 batch = dict(items=items, valid=valid, feedback=feedback, ratio=bucket,
                              place=place, gap=gap)
+                for name, index in self.category_indices.items():
+                    batch[name] = index[get(name).long()].masked_fill(~valid, 0)
+                if long_summary_blocks:
+                    batch.update(self.weekly_history.batch(
+                        users.cpu().numpy(), (positions - counts).cpu().numpy(), weeks.cpu().numpy(),
+                        long_summary_blocks, 'cpu'))
         with region(self.timer, 'h2d'):
             if self.pinned and torch.device(device).type == 'cuda':
                 batch = {name: value.pin_memory() for name, value in batch.items()}
@@ -253,12 +295,15 @@ class TensorEventStore:
     def train_batch(self, selected, config, device):
         if config.packed_window:
             raise ValueError('tensor path preserves the full-target random shuffle')
+        alpha = config.user_weight_alpha
+        multipliers = self.user_weight_multipliers(alpha) if alpha else None
         with region(self.timer, 'take_batch'):
             selected = torch.as_tensor(selected, device=self.storage_device).long()
             positions = self.target_positions[selected].long()
             users = self.tables['user_row'][positions].long()
         weeks = self.tables['week'][positions]
-        batch = self.history_batch(positions, users, weeks, config.max_history, device)
+        batch = self.history_batch(positions, users, weeks, config.max_history, device,
+                                   long_summary_blocks=config.long_summary_blocks)
         rows = self.tables['catalog_row'][positions].long()
         ids = self.tables['item'][positions]
         if config.mns_negatives:
@@ -271,8 +316,12 @@ class TensorEventStore:
             batch['target_features'] = self.catalog.features_by_rows(rows, device)
         positives = self.positives.batch(users, ids)
         with region(self.timer, 'h2d'):
+            weights = self.weights[selected]
+            if multipliers is not None:
+                # Only loss weights change, so candidate sampling probabilities and logQ stay unchanged.
+                weights = weights * multipliers[users]
             return (batch, ids.to(device), positives, self.q[rows].to(device),
-                    self.weights[selected].to(device=device, dtype=torch.float32))
+                    weights.to(device=device, dtype=torch.float32))
 
     def query_batch(self, user_ids, config, device):
         users = np.searchsorted(self.user_ids, user_ids)
@@ -280,4 +329,4 @@ class TensorEventStore:
         found = (users < len(self.user_ids)) & (self.user_ids[bounded] == user_ids)
         ends = np.where(found, self.offsets[bounded + 1], self.offsets[bounded])
         return self.history_batch(ends, bounded, np.full(len(users), 25),
-                                   config.max_history, device)
+                                   config.max_history, device, long_summary_blocks=config.long_summary_blocks)

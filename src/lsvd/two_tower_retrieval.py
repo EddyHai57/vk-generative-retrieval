@@ -11,6 +11,47 @@ from .two_tower_data import encode_batch
 
 
 GROUP_NAMES = ("本地见过", "仅本地未见", "全站新视频（代理）")
+ACTIVITY_GROUP_NAMES = (
+    "活跃度 0", "活跃度 1-64", "活跃度 65-512", "活跃度 513-2048", "活跃度 >2048",
+)
+
+
+def activity_group_indices(store, data):
+    """Count each eligible ruler hit in the uncapped train sequences."""
+    users = data.user_ids
+    present = np.isin(users, store.user_ids)
+    if np.any(np.isin(users[~present], data.history_user_ids)):
+        raise ValueError("activity groups need training sequences for every query with history")
+    matched = np.flatnonzero(present)
+    counts = np.zeros(len(users), dtype=np.int64)
+    columns = store.columns
+    for query, row in zip(matched, np.searchsorted(store.user_ids, users[matched])):
+        block = slice(*store.offsets[row:row + 2])
+        week, place = columns["week"][block], columns["place"][block]
+        eligible = (week >= 0) & (week <= 24) & ((place == 0) | (place == 1))
+        # One count per natural target row, matching user_weight_alpha.
+        counts[query] = np.count_nonzero(
+            eligible & (columns["main"][block] | columns["secondary"][block]))
+    return np.searchsorted([0, 64, 512, 2048], counts, side="left")
+
+
+def evaluate_activity_path(catalog, data, predictions, indices, replicates):
+    from .evaluation import evaluate_query_groups, main_query_hits
+
+    global_new = catalog.groups[catalog.rows(data.targets["item_id"])] == 2
+    main_stats, global_new_stats = main_query_hits(data, predictions, global_new)
+    groups = evaluate_query_groups(*main_stats, indices, ACTIVITY_GROUP_NAMES, replicates=replicates)
+    return groups, (main_stats, global_new_stats)
+
+
+def save_per_query_hits(output, user_ids, main_path, cold_path):
+    arrays = {"user_ids": user_ids}
+    for name, (targets, main_hits), (_, cold_hits) in zip(("main", "global_new"), main_path, cold_path):
+        arrays[f"{name}_targets"] = targets
+        arrays[f"{name}_hits@200"] = main_hits
+        arrays[f"cold_{name}_hits@200"] = cold_hits
+    with output.open("xb") as handle:
+        np.savez_compressed(handle, **arrays)
 
 
 def export_item_embeddings(model, catalog, device, output, batch_size=8192):
@@ -110,6 +151,55 @@ def top_order(rows, scores, catalog, ties, k):
     return rows[order], scores[order]
 
 
+def exact_overlaps(catalog, data, ties, user_vectors, positions, predictions,
+                   item_vectors, export_batch, k, stop_requested):
+    """Compare IVF with a blocked, seen-filtered exact search on nonzero queries."""
+    if stop_requested and stop_requested():
+        return None
+    nonzero = np.any(user_vectors[positions], axis=1)
+    positions = positions[nonzero]
+    if not len(positions):
+        return [], int(np.count_nonzero(~nonzero))
+    vectors = user_vectors[positions]
+    users = data.user_ids[positions]
+    seen_rows = []
+    for user in users:
+        items = data.seen_items(int(user))
+        rows = np.searchsorted(catalog.ids, items)
+        safe = np.minimum(rows, len(catalog.ids) - 1)
+        seen_rows.append(np.sort(rows[(rows == safe) & (catalog.ids[safe] == items)]))
+    exact = [(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32))] * len(users)
+    for start in range(0, len(catalog.ids), export_batch):
+        if stop_requested and stop_requested():
+            return None
+        stop = min(start + export_batch, len(catalog.ids))
+        rows = np.arange(start, stop)
+        items = item_vectors(rows)
+        for batch in range(0, len(users), 256):
+            if stop_requested and stop_requested():
+                return None
+            scores = vectors[batch:batch + 256] @ items.T
+            for local, row_scores in enumerate(scores):
+                query = batch + local
+                seen = seen_rows[query]
+                low, high = np.searchsorted(seen, [start, stop])
+                allowed = np.ones(len(rows), dtype=bool)
+                allowed[seen[low:high] - start] = False
+                old_rows, old_scores = exact[query]
+                exact[query] = top_order(
+                    np.r_[old_rows, rows[allowed]], np.r_[old_scores, row_scores[allowed]],
+                    catalog, ties, k,
+                )
+    overlaps = []
+    for user, (rows, _) in zip(users, exact):
+        expected = set(catalog.ids[rows].tolist())
+        got = predictions[int(user)][:k]
+        overlaps.append(len(expected.intersection(got)) / max(1, len(expected)))
+    if stop_requested and stop_requested():
+        return None
+    return overlaps, int(np.count_nonzero(~nonzero))
+
+
 def retrieve(
     model,
     catalog,
@@ -120,6 +210,8 @@ def retrieve(
     *,
     cold=False,
     exact_users=8,
+    ann_exact_users=0,
+    stop_requested=None,
     export_batch=8192,
     nlist=1024,
     nprobe=64,
@@ -162,6 +254,7 @@ def retrieve(
                     .numpy()
                 )
         user_vectors = np.concatenate(users).astype(np.float32)
+        nonzero_queries = np.any(user_vectors, axis=1)
         query_encode_seconds = time.perf_counter() - query_started
         nlist = max(1, min(nlist, len(catalog.ids) // 40))
         index = faiss.IndexIVFFlat(
@@ -231,7 +324,7 @@ def retrieve(
                 retry = []
                 for row, local in enumerate(pending):
                     user = int(data.user_ids[start + local])
-                    if not np.any(vectors[local]):
+                    if not nonzero_queries[start + local]:
                         predictions[user] = []
                         empty += 1
                         continue
@@ -303,6 +396,27 @@ def retrieve(
             cold_candidate_path=cold,
             tie_seed=20261108,
         )
+        if ann_exact_users:
+            audit_started = time.perf_counter()
+            seed = model.config.user_hash_seed
+            positions = np.sort(np.random.default_rng(seed).choice(
+                len(data.user_ids), size=min(ann_exact_users, len(data.user_ids)), replace=False,
+            ))
+            audit = exact_overlaps(
+                catalog, data, ties, user_vectors, positions, predictions,
+                item_vectors, export_batch, 200, stop_requested,
+            )
+            if audit is None:
+                details["ann_exact_overlap"] = {"skipped": "budget"}
+            else:
+                rates, zero_skipped = audit
+                p10, p50, p90 = np.percentile(rates, [10, 50, 90]).tolist() if rates else (None,) * 3
+                details["ann_exact_overlap"] = dict(
+                    k=200, sample_seed=seed, requested_users=ann_exact_users, sampled_users=len(positions),
+                    compared_users=len(rates), zero_queries_skipped=zero_skipped,
+                    mean=float(np.mean(rates)) if rates else None, p10=p10, p50=p50, p90=p90,
+                    seconds=time.perf_counter() - audit_started,
+                )
         if output is not None:
             output = Path(output)
             output.mkdir(parents=True, exist_ok=False)
